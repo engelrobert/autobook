@@ -1,14 +1,20 @@
 // Step 4: the laid-out book as spreads. Pages are laid out by themselves whenever the selection
-// changed; click a photo on a page to swap, enlarge or remove it, and the pages follow.
+// changed; click a photo on a page to swap, resize or remove it. Only the page concerned changes, and
+// only pages that changed are drawn again.
+// Drag a photo onto another one: on the same page they change places, on another page you are asked.
 // The page design bar sets the frame and colour of the whole book, the palette on a page its own colour.
+// The palette on the cover: the colour of back and spine, and the photo across the whole cover.
 // "Choose the cut" moves a trimmed photo inside its space, so you decide which part is cut away.
 
 import { G, api, bookApi, bookUrl, loadBook, poll, profileOf, runJob, thumbUrl } from "../api.js";
 import { countSlider } from "../count.js";
 import { el, icon, progressBar, show, toast } from "../dom.js";
+import { historyButtons } from "../history.js";
 import { t } from "../i18n.js";
 import { onLeave } from "../main.js";
+import { sizeButtons } from "../photos.js";
 import * as P from "../plan.js";
+import { swapDialog } from "./browser.js";
 
 // Lay the pages out (again) with a progress screen. Returns false when the user has to decide
 // something first (a conflict with changes made in the Fotobuch program) or it failed.
@@ -81,19 +87,50 @@ export async function bookStep(B) {
   render(B, pages);
 }
 
-let relayoutTimer = null;
+let relayoutTimer = null, relayouts = 0;
+let sizing = null;  // { id, size, area }: a photo just sized by hand, to tell when the page can't follow
 function scheduleRelayout(B) {
   clearTimeout(relayoutTimer);
+  const mine = ++relayouts;
   const holder = document.getElementById("relayout-holder");
   if (holder) holder.replaceChildren(el("div", { class: "relayout" }, el("span", { class: "spinner" }), t("book.relaying")));
+  document.querySelector(".spread-stage")?.classList.add("busy");
+  const stillHere = () => mine === relayouts && location.hash.endsWith("/book");
   relayoutTimer = setTimeout(async () => {
     await P.flush();
     if (!location.hash.endsWith("/book")) return;
-    if (await layout(B, { quiet: document.getElementById("relayout-holder") })) {
-      const { pages } = await api("GET", bookApi(B.name, "pages"));
-      render(B, pages);
-    }
-  }, 900);
+    if (!(await layout(B, { quiet: document.getElementById("relayout-holder") }))) return;
+    if (!stillHere()) return;  // another change came meanwhile: its own layout is on the way
+    const { pages } = await api("GET", bookApi(B.name, "pages"));
+    await loaded(pages);
+    if (!stillHere()) return;
+    render(B, pages);
+    tellSize();
+  }, 350);
+}
+
+// The new pictures are there before the pages change, so nothing flashes white
+async function loaded(pages) {
+  const shown = new Set([...document.querySelectorAll(".spread .pg > img")].map(i => i.getAttribute("src")));
+  const fresh = pages.map(p => p.image).filter(src => !allImages.has(src));
+  const want = [...fresh.slice(0, 4), ...shown].map(src => { const i = new Image(); i.src = src; return i.decode().catch(() => {}); });
+  await Promise.race([Promise.all(want), new Promise(r => setTimeout(r, 2000))]);
+}
+
+let allImages = new Set();  // the pictures of the layout on screen
+
+const areaOf = id => {
+  const r = shownPages.filter(pg => pg.kind === "photos").flatMap(pg => pg.rects || []).find(x => x.id === id);
+  return r ? r.w * r.h : 0;
+};
+
+function tellSize() {
+  if (!sizing) return;
+  const { id, size, area } = sizing;
+  sizing = null;
+  const now = areaOf(id);
+  if (!area || !now || size === "normal") return;
+  if (size === "small" ? now > area * 0.93 : now < area * 1.07) toast(t(`size.noRoom.${size}`), { ms: 9000 });
 }
 
 function spreadsOf(pages) {
@@ -108,6 +145,8 @@ function spreadsOf(pages) {
 
 function render(B, pages) {
   shownPages = pages;
+  allImages = new Set(pages.map(p => p.image));
+  P.adoptPages(B.plan, Object.fromEntries(B.plan.chapters.map(c => [c.id, chapterSplit(B, c.id)])));
   const { spreads, inner } = spreadsOf(pages);
   const key = `spread:${B.name}`;
   let idx = Math.min(Number(sessionStorage.getItem(key) || 0), Math.max(0, spreads.length - 1));
@@ -129,7 +168,7 @@ function render(B, pages) {
       el("img", { src: pg.image, alt: label({ left: pg }),
         onload: e => { if (cover) stage.style.setProperty("--cover-ar", (e.target.naturalWidth / e.target.naturalHeight).toFixed(3)); } }));
     pageOfBox.set(box, pg);
-    const rects = [...(pg.rects || [])];
+    const rects = (pg.rects || []).map(r => (cover ? { ...r, cover: true } : r));
     const opener = pg.kind === "opener" ? P.chapterById(B.plan, pg.chapter)?.divider : null;
     if (opener?.style === "hero" && opener.photo) {  // a full-page chapter photo: its cut can be chosen too
       rects.push({ id: opener.photo, x: 0, y: 0, w: 1, h: 1, ar: pageAr, opener: true });
@@ -143,6 +182,11 @@ function render(B, pages) {
         onclick: e => { e.stopPropagation(); if (!hot.dataset.dragged) photoMenu(B, pg, r, box, hot); delete hot.dataset.dragged; } });
       if (pg.kind === "photos") draggable(B, pg, r, hot);
       box.append(hot);
+    }
+    if (cover && pg.photos.length) {
+      const btn = el("button", { class: "pg-color cover-btn", "aria-label": t("coverMenu.title"), title: t("coverMenu.title"),
+        onclick: e => { e.stopPropagation(); coverMenu(B, pg, box, btn); } }, icon("palette", 22), t("coverMenu.open"));
+      box.append(btn);
     }
     const key = colourKey(B, pg);
     if (key) {
@@ -178,7 +222,7 @@ function render(B, pages) {
   show(el("div", { class: "page wide" },
     el("div", { class: "sel-head" },
       el("div", { class: "col" }, el("h1", {}, t("book.title")), el("span", { class: "muted" }, t("book.lead", { n: inner.length }))),
-      el("div", { class: "row" }, el("span", { id: "relayout-holder" },
+      el("div", { class: "row" }, historyButtons(), el("span", { id: "relayout-holder" },
         el("span", { class: "save-status saved" }, icon("check", 18, { width: 2.4 }), t("book.upToDate"))),
       el("a", { class: "btn primary big", href: bookUrl(B.name, "print") }, t("book.next"), icon("next", 22)))),
     blanks ? el("div", { class: "card note row" }, icon("warn", 22),
@@ -195,7 +239,7 @@ function render(B, pages) {
   if (keyHandler) document.removeEventListener("keydown", keyHandler);
   keyHandler = e => {
     if (!location.hash.endsWith("/book") || !document.getElementById("overlay").hidden) return;
-    if (["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName) || document.querySelector(".crop-edit")) return;
+    if (["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName) || document.querySelector(".crop-edit, .modal-back")) return;
     if (e.key === "ArrowLeft") go(idx - 1);
     if (e.key === "ArrowRight") go(idx + 1);
   };
@@ -220,10 +264,11 @@ function photoMenu(B, pg, r, box, hot) {
     sibs,
     trimmed(B, r) ? el("button", { class: "pop-item", onclick: () => { close(); cropEditor(B, r, r.spread ? box.closest(".spread") : box); } },
       icon("crop", 20), t("crop.choose")) : null,
-    isCover ? el("a", { class: "pop-item", href: bookUrl(B.name, "selection") }, icon("cover", 20), t("book.otherCover")) : null,
+    el("button", { class: "pop-item", onclick: () => { close(); openSwap(B, pg, id); } },
+      icon("swap", 20), t(isCover ? "book.otherCover" : "swap.open")),
+    p && layout === "normal" && pg.kind === "photos" && pg.photos.length > 1
+      ? sizeButtons(p, size => { sizing = { id, size, area: areaOf(id) }; close(); }) : null,
     ...pageItems(B, pg, p, close),
-    p && layout === "normal" ? el("button", { class: "pop-item", onclick: () => { close(); P.change(p.weight > 1 ? t("done.smaller") : t("done.bigger"), pl => P.toggleBig(pl, id)); } },
-      icon(p.weight > 1 ? "smaller" : "bigger", 20), p.weight > 1 ? t("act.smaller") : t("act.bigger")) : null,
     p ? el("button", { class: "pop-item danger", onclick: () => { close(); P.change(t("done.removed"), pl => P.removePhoto(pl, id)); } },
       icon("close", 20), t("act.remove")) : null,
     el("button", { class: "pop-item", onclick: () => { sessionStorage.setItem("focus", id); location.hash = bookUrl(B.name, "selection"); } },
@@ -242,6 +287,19 @@ function photoMenu(B, pg, r, box, hot) {
         onclick: () => { close(); P.change(t("done.swapped"), pl => P.swap(pl, B, id, s.id)); } },
       el("img", { src: thumbUrl(B.name, s.id), alt: "" })))));
   }).catch(() => {});
+}
+
+// Any photo in the place of this one: on a page, as chapter photo or on the cover
+function openSwap(B, pg, id) {
+  const kind = pg.kind === "cover" ? "cover" : pg.kind === "opener" ? "opener" : "page";
+  swapDialog(B, id, { kind, onPick: other => {
+    if (kind === "cover") {
+      P.change(t("done.cover"), pl => { P.setCrop(pl, id, null); P.setCover(pl, B, other); });
+    } else {
+      const inBook = !!P.photoOf(B.plan, other);
+      P.change(t(inBook ? "done.exchanged" : "done.swapped"), pl => P.swap(pl, B, id, other));
+    }
+  } });
 }
 
 // A book too short for the printer gets more photos instead of blank pages
@@ -283,7 +341,10 @@ function refreshDesign(B) {
 
 // A page's own colour is stored under its first photo, a plain chapter page's under its chapter
 function colourKey(B, pg) {
-  if (pg.kind === "photos" && pg.photos.length) return pg.photos[0];
+  if (pg.kind === "photos" && pg.photos.length) {
+    const colours = B.plan.book.page_colors || {};
+    return pg.photos.find(id => colours[id]) || pg.photos[0];  // after a swap it may be another photo of the page
+  }
   if (pg.kind === "opener" && P.chapterById(B.plan, pg.chapter)?.divider.style === "plain") return `chapter:${pg.chapter}`;
   return null;
 }
@@ -309,6 +370,39 @@ function colourMenu(B, key, box, btn) {
   setTimeout(() => document.addEventListener("click", outside), 0);
 }
 
+// ── the cover ────────────────────────────────────────────────────────────
+function coverMenu(B, pg, box, btn) {
+  document.querySelectorAll(".pg-pop").forEach(p => p.remove());
+  const b = B.plan.book, id = b.cover_photo, shape = photoShape(B, id);
+  const pop = el("div", { class: "pg-pop cover-pop", role: "dialog", "aria-label": t("coverMenu.title") });
+  const close = () => { pop.remove(); btn.classList.remove("on"); document.removeEventListener("click", outside); };
+  const outside = e => { if (!pop.contains(e.target)) close(); };
+  btn.classList.add("on");
+  const wide = shape >= P.LANDSCAPE;
+  const wrap = el("input", { type: "checkbox", checked: !!b.cover_wrap, disabled: !wide && !b.cover_wrap });
+  wrap.addEventListener("change", () => { close(); P.change(t(wrap.checked ? "coverMenu.wrapOn" : "coverMenu.wrapOff"), pl => P.setCoverWrap(pl, wrap.checked)); });
+  // how much of the photo is cut away across the whole cover, and how sharp it is then
+  const ar = pg.w_mm / pg.h_mm, lost = Math.round(100 * (1 - Math.min(shape / ar, ar / shape)));
+  const px = (B.photos[id] || {}).w || 0, ppi = Math.round((shape > ar ? px * ar / shape : px) / (pg.w_mm / 25.4));
+  const note = !wide ? t("coverMenu.portrait") : [t("coverMenu.lost", { n: lost }), ppi && ppi < 180 ? t("coverMenu.soft", { n: ppi }) : null].filter(Boolean).join(" ");
+  const spine = b.cover_spine || "photo", colourMatters = !b.cover_wrap || spine === "colour";
+  pop.append(...[
+    el("button", { class: "pop-x", "aria-label": t("lb.close"), onclick: close }, icon("close", 18)),
+    el("strong", { class: "pop-title" }, t("coverMenu.title")),
+    el("label", { class: "check-row" }, wrap, el("span", { class: "col" }, el("strong", {}, t("coverMenu.wrap")), el("span", { class: "muted small" }, note))),
+    b.cover_wrap ? el("div", { class: "col tight-col" }, el("span", { class: "design-label" }, t("coverMenu.spine")),
+      el("div", { class: "seg size-seg", role: "radiogroup", "aria-label": t("coverMenu.spine") }, ["photo", "colour"].map(s =>
+        el("button", { class: "seg-btn" + (s === spine ? " on" : ""), role: "radio", "aria-checked": String(s === spine),
+          onclick: () => { if (s !== spine) { close(); P.change(t("coverMenu.spineDone"), pl => P.setCoverSpine(pl, s)); } } }, t(`coverMenu.spine.${s}`))))) : null,
+    colourMatters ? el("div", { class: "col tight-col" }, el("span", { class: "design-label" }, t(b.cover_wrap ? "coverMenu.spineColour" : "coverMenu.colour")),
+      swatchRow(b.cover_color || "white", c => { close(); P.change(t("coverMenu.colourDone"), pl => P.setCoverColor(pl, c)); })) : null,
+  ].filter(Boolean));
+  box.append(pop);
+  pop.style.left = `${Math.max(8, Math.min(box.clientWidth - pop.offsetWidth - 8, btn.offsetLeft + btn.offsetWidth - pop.offsetWidth))}px`;
+  pop.style.top = `${btn.offsetTop + btn.offsetHeight + 8}px`;
+  setTimeout(() => document.addEventListener("click", outside), 0);
+}
+
 // ── choosing the cut ─────────────────────────────────────────────────────
 const photoShape = (B, id) => { const m = B.photos[id] || {}; return (m.w || 3) / (m.h || 2); };
 const trimmed = (B, r) => !!r.ar && Math.abs(Math.log(photoShape(B, r.id) / r.ar)) > 0.01;
@@ -324,7 +418,9 @@ function cropEditor(B, r, box) {
   // where autobook cuts by itself: centred on the faces when the AI found them, otherwise the middle
   const centreOn = (at, full, part) => (full > part ? Math.max(0, Math.min(1, (at * full - part / 2) / (full - part))) : 0.5);
   const face = (B.focus || {})[r.id];
-  const auto = face ? [centreOn(face[0], iw, sw), centreOn(face[1], ih, sh)] : [0.5, r.opener ? 0.4 : 0.5];
+  const wrapped = r.cover && B.plan.book.cover_wrap;  // then faces belong on the front, the right half
+  const faceX = face ? Math.max(0, face[0] - (wrapped ? 0.25 * Math.min(1, sw / iw) : 0)) : 0;
+  const auto = face ? [centreOn(faceX, iw, sw), centreOn(face[1], ih, sh)] : [0.5, r.opener || r.cover ? 0.4 : 0.5];
   const start = (B.plan.book.crops || {})[r.id] || auto;
   let [fx, fy] = start;
   const src = thumbUrl(B.name, r.id, 1024);
@@ -430,13 +526,44 @@ function pageItems(B, pg, p, close) {
   } else if (layout !== "normal") {
     out.push(item("smaller", t("layout.normal"), () => P.change(t("layout.normalDone"), pl => P.setLayout(pl, id, "normal"))));
   }
-  if (c?.pages) out.push(item("swap", t("move.auto"), () => P.change(t("move.autoDone"), pl => P.setPages(pl, c.id, null))));
+  if (c && P.ownPages(c)) out.push(item("swap", t("move.auto"), () => P.change(t("move.autoDone"), pl => P.setPages(pl, c.id, null))));
   return out;
 }
 
-// Drag a photo onto the other page of the spread (mouse, finger or pen); a short press still opens the menu.
+// The photo under the pointer on a page, other than the dragged one
+function photoAt(x, y, notThis) {
+  return document.elementsFromPoint(x, y).find(e => e.classList.contains("hot") && e !== notThis) || null;
+}
+
+const photoOfHot = new WeakMap();
+
+// Dropped on a photo of another page: change places, or move there?
+function dropMenu(B, id, other, target, box) {
+  document.querySelectorAll(".pg-pop").forEach(p => p.remove());
+  const pop = el("div", { class: "pg-pop", role: "dialog", "aria-label": t("drop.title") });
+  const close = () => { pop.remove(); document.removeEventListener("click", outside); };
+  const outside = e => { if (!pop.contains(e.target)) close(); };
+  const here = P.chapterOf(B.plan, id) === P.chapterOf(B.plan, other);
+  pop.append(...[
+    el("button", { class: "pop-x", "aria-label": t("lb.close"), onclick: close }, icon("close", 18)),
+    el("strong", { class: "pop-title" }, t("drop.title")),
+    el("div", { class: "row tight" }, el("img", { class: "pop-thumb", src: thumbUrl(B.name, id), alt: "" }), icon("swap", 22),
+      el("img", { class: "pop-thumb", src: thumbUrl(B.name, other), alt: "" })),
+    el("button", { class: "pop-item", onclick: () => { close(); P.change(t("done.exchanged"), pl => P.exchange(pl, id, other)); } },
+      icon("swap", 20), t("drop.exchange")),
+    here ? el("button", { class: "pop-item", onclick: () => { close(); moveTo(B, id, target); } }, icon("move", 20), t("drop.move")) : null,
+  ].filter(Boolean));
+  box.append(pop);
+  pop.style.left = `${Math.max(8, (box.clientWidth - pop.offsetWidth) / 2)}px`;
+  pop.style.top = `${Math.max(8, (box.clientHeight - pop.offsetHeight) / 2)}px`;
+  setTimeout(() => document.addEventListener("click", outside), 0);
+}
+
+// Drag a photo onto another one, or onto the other page of the spread (mouse, finger or pen); a short
+// press still opens the menu.
 function draggable(B, pg, r, hot) {
   let start = null, ghost = null;
+  photoOfHot.set(hot, r.id);
   hot.addEventListener("pointerdown", e => { start = { x: e.clientX, y: e.clientY, id: e.pointerId }; });
   hot.addEventListener("pointermove", e => {
     if (!start) return;
@@ -449,11 +576,13 @@ function draggable(B, pg, r, hot) {
     if (ghost) {
       ghost.style.left = `${e.clientX}px`;
       ghost.style.top = `${e.clientY}px`;
-      document.querySelectorAll(".pg.drop").forEach(x => x.classList.remove("drop"));
+      document.querySelectorAll(".pg.drop, .hot.drop").forEach(x => x.classList.remove("drop"));
       ghost.hidden = true;
       const over = document.elementFromPoint(e.clientX, e.clientY)?.closest(".pg");
+      const onto = photoAt(e.clientX, e.clientY, hot);
       ghost.hidden = false;
-      if (over && pageOfBox.get(over) !== pg) over.classList.add("drop");
+      if (onto && photoOfHot.has(onto)) onto.classList.add("drop");
+      else if (over && pageOfBox.get(over) !== pg) over.classList.add("drop");
     }
   });
   const end = e => {
@@ -462,10 +591,14 @@ function draggable(B, pg, r, hot) {
       ghost = null;
       hot.classList.remove("dragging");
       hot.dataset.dragged = "1";  // no menu after a drag
-      document.querySelectorAll(".pg.drop").forEach(x => x.classList.remove("drop"));
+      document.querySelectorAll(".pg.drop, .hot.drop").forEach(x => x.classList.remove("drop"));
       const over = document.elementFromPoint(e.clientX, e.clientY)?.closest(".pg");
       const target = over && pageOfBox.get(over);
-      if (target && target !== pg) {
+      const onto = photoAt(e.clientX, e.clientY, hot), other = onto && photoOfHot.get(onto);
+      if (other && other !== r.id) {
+        if (target === pg) P.change(t("done.exchanged"), pl => P.exchange(pl, r.id, other));
+        else dropMenu(B, r.id, other, target, over);
+      } else if (target && target !== pg) {
         if (target.kind === "photos") moveTo(B, r.id, target);
         else toast(t("move.otherChapter"));
       }

@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageChops
 
 from autobook.thumbs import open_upright
 
@@ -22,6 +22,8 @@ HERO_FOCUS = (0.5, 0.4)  # sides centred; a little more of the upper part (skies
 # (epubli: "may not be printed at all"). (where it starts or ends as a share of the height, darkest)
 OPENER_SHADE = (0.42, 170 / 255)  # chapter pages: from 42 % down, darkest at the bottom edge
 COVER_SCRIM = (0.45, 150 / 255)  # front cover: darkest at the top edge, gone at 45 %
+WRAP_FOOT = (0.78, 180 / 255)  # a photo all round the cover: from 78 % down, under the small line on the back
+WRAP_SPINE = (120 / 255, 6.0)  # … and along the spine under the book title; it fades out over 6 mm on each side
 
 
 def shade(im: Image.Image, edge: float, darkest: float, *, top: bool) -> Image.Image:
@@ -84,6 +86,47 @@ def hero_crop(src: str | Path, out: Path, size: tuple[int, int],
     else:  # an older book's cover file keeps its name, so it keeps its type too
         im.save(out, icc_profile=icc)
     return out
+
+
+def wrap_cover(src: str | Path, out: Path, size: tuple[int, int], spine: tuple[float, float] | None, mm: float,
+               focus: tuple[float, float] | None = None, point: tuple[float, float] | None = None) -> Path:
+    """The photo for back, spine and front in one: cut to the whole cover and darker at the top (title),
+    at the bottom (the small line on the back) and along the spine. spine: where it starts and ends as
+    shares of the width (None: it gets a strip of its own colour); mm: the cover's width, for the soft
+    edges. Faces are kept on the front (the right half) as far as the photo allows."""
+    tw, th = size
+    if point and not focus:
+        with open_upright(src) as im:
+            w, h = im.size
+        part = min(1.0, h * tw / th / w)  # the share of the photo's width that stays
+        point = (max(0.0, min(1.0, point[0] - 0.25 * part)), point[1])
+    im = _crop(src, tw / th, focus, point)
+    icc = im.info.get("icc_profile")
+    if im.width > tw:
+        im = im.resize((tw, th), Image.Resampling.LANCZOS)
+    im = im.convert("RGB")
+    w, h = im.size
+    rows = [1 - COVER_SCRIM[1] * max(0.0, 1 - y / (h * COVER_SCRIM[0]))
+            - WRAP_FOOT[1] * max(0.0, (y / h - WRAP_FOOT[0]) / (1 - WRAP_FOOT[0])) for y in range(h)]
+    mask = _strip([round(255 * v) for v in rows], (1, h)).resize((w, h))
+    if spine:
+        soft = WRAP_SPINE[1] / mm  # as a share of the width
+        away = [max(spine[0] - x / w, x / w - spine[1], 0.0) for x in range(w)]
+        cols = [1 - WRAP_SPINE[0] * max(0.0, 1 - d / soft) for d in away]
+        mask = ImageChops.multiply(mask, _strip([round(255 * v) for v in cols], (w, 1)).resize((w, h)))
+    im = ImageChops.multiply(im, Image.merge("RGB", (mask, mask, mask)))
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if out.suffix.lower() in (".jpg", ".jpeg"):
+        im.save(out, "JPEG", quality=92, subsampling=0, icc_profile=icc)
+    else:
+        im.save(out, icc_profile=icc)
+    return out
+
+
+def _strip(values: list[int], size: tuple[int, int]) -> Image.Image:
+    im = Image.new("L", size)
+    im.putdata(values)
+    return im
 
 
 def spread_halves(src: str | Path, out_left: Path, out_right: Path, page: tuple[int, int], spread_w: int,

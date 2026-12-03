@@ -121,6 +121,21 @@ AUTOBOOK_DEFS = r'''
   if ab_pn.at("enabled", default: true) and not is_full { ab_page_number(display_nr, paint) }
 }
 
+// The cover's colour under everything, bleed (or wrap) included; with a photo all round it only shows
+// as the spine's strip, when the spine is not to show the photo
+#let ab_cover = ab.at("cover", default: (:))
+#let ab_cover_bg = rgb(ab_cover.at("bg", default: "#FFFFFF"))
+#let ab_cover_wrap = ab_cover.at("wrap", default: false)
+#let ab_spine_strip = ab_cover_wrap and ab_cover.at("spine", default: "photo") == "colour"
+#let ab_spine_ink = if ab_cover_wrap and not ab_spine_strip { white } else { rgb(ab_cover.at("spine_ink", default: "#000000")) }
+#let ab_back_ink = if ab_cover_wrap { white } else { rgb(ab_cover.at("ink", default: "#2d3a45")) }
+#let ab_cover_fill(total_w, h, c_bleed, c_margin) = place(top + left, dx: -c_margin - c_bleed, dy: -c_margin - c_bleed,
+  rect(width: total_w * 1mm + 2 * c_bleed, height: h * 1mm + 2 * c_bleed, stroke: none, fill: ab_cover_bg))
+#let ab_cover_strip(spine_x, spine_w, h, c_bleed, c_margin) = if ab_spine_strip {
+  place(top + left, dx: spine_x * 1mm - c_margin, dy: -c_margin - c_bleed,
+    rect(width: spine_w * 1mm, height: h * 1mm + 2 * c_bleed, stroke: none, fill: ab_cover_bg))
+}
+
 // Cover text: title block on the front panel, a small line on the back panel
 #let ab_cover_text(spine_x, spine_w, total_w, h, c_bleed, c_margin) = {
   let c = ab.at("cover", default: (:))
@@ -141,7 +156,7 @@ AUTOBOOK_DEFS = r'''
   if back != "" {
     place(top + left, dx: -c_margin, dy: -c_margin,
       box(width: spine_x * 1mm, height: h * 1mm, inset: ab_safe,
-        align(center + bottom, text(size: 9pt * ab_unit, fill: ab_ink)[#back])))
+        align(center + bottom, text(size: 9pt * ab_unit, fill: ab_back_ink)[#back])))
   }
 }
 '''
@@ -198,6 +213,14 @@ PATCHES = [
      "#place(top + left, dx: ab_spine_x * 1mm, dy: -cover_bleed, rect("),
     ("#place(top + left, dx: (cover_front_back_w / 2 - spine_w / 2) * 1mm, dy: 0mm, box(",
      "#place(top + left, dx: ab_spine_x * 1mm, dy: 0mm, box("),
+    ("    #let cover_data = data.layout.at(0)\n",
+     "    #let cover_data = data.layout.at(0)\n"
+     "    #ab_cover_fill(cover_total_w, cover_h, cover_bleed, cover_margin)  // AUTOBOOK\n"),
+    ("    // Spine text — reads bottom-to-top",
+     "    #ab_cover_strip(ab_spine_x, spine_w, cover_h, cover_bleed, cover_margin)  // AUTOBOOK\n"
+     "    // Spine text — reads bottom-to-top"),
+    ("          size: calc.min(20mm, spine_w * 0.9 * 1mm),\n",
+     "          size: calc.min(20mm, spine_w * 0.9 * 1mm),\n          fill: ab_spine_ink,  // AUTOBOOK\n"),
     # 3. cover text before the cover watermark
     ("    #if not is_final and show_preview_watermark [#render_preview_watermark(\"Cover\")]",
      "    #ab_cover_text(ab_spine_x, spine_w, cover_total_w, cover_h, cover_bleed, cover_margin)  // AUTOBOOK\n"

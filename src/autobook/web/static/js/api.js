@@ -23,12 +23,12 @@ export async function api(method, path, body) {
 
 // Follow a background job; onProgress(job) gets {stage, done, total}. Resolves with its result.
 export async function poll(jobId, onProgress = () => {}) {
-  for (;;) {
+  for (let wait = 200; ; wait = Math.min(1200, wait * 1.25)) {  // small changes are done in a few seconds
     const j = await api("GET", `/api/job/${jobId}`);
     if (j.status === "done") return j.result;
     if (j.status === "error") throw new Error(j.error);
     onProgress(j);
-    await new Promise(r => setTimeout(r, 1200));
+    await new Promise(r => setTimeout(r, wait));
   }
 }
 

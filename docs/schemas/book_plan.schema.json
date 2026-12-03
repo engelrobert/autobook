@@ -112,6 +112,25 @@
           "title": "Auto Fit",
           "type": "boolean"
         },
+        "cover_color": {
+          "default": "white",
+          "title": "Cover Color",
+          "type": "string"
+        },
+        "cover_wrap": {
+          "default": false,
+          "title": "Cover Wrap",
+          "type": "boolean"
+        },
+        "cover_spine": {
+          "default": "photo",
+          "enum": [
+            "photo",
+            "colour"
+          ],
+          "title": "Cover Spine",
+          "type": "string"
+        },
         "cover_size": {
           "anyOf": [
             {
@@ -235,6 +254,24 @@
           ],
           "default": null,
           "title": "Pages"
+        },
+        "laid_out": {
+          "anyOf": [
+            {
+              "items": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Laid Out"
         }
       },
       "required": [
@@ -379,6 +416,23 @@
           "title": "Weight",
           "type": "number"
         },
+        "size": {
+          "anyOf": [
+            {
+              "enum": [
+                "small",
+                "normal",
+                "big"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Size"
+        },
         "strong": {
           "default": false,
           "title": "Strong",
@@ -425,6 +479,11 @@
           ],
           "title": "Layout",
           "type": "string"
+        },
+        "placed": {
+          "default": false,
+          "title": "Placed",
+          "type": "boolean"
         }
       },
       "required": [

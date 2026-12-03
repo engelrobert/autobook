@@ -3,6 +3,7 @@
 
 import { api, bookApi, thumbUrl } from "../api.js";
 import { el, icon } from "../dom.js";
+import { sizeButtons } from "../photos.js";
 import { clock, getLang, t, weekday } from "../i18n.js";
 import * as P from "../plan.js";
 
@@ -69,13 +70,12 @@ function actions() {
     fav >= 2 ? t("lb.favBest") : t("lb.fav")));
   if (p && p.reason && getLang() === "en") out.push(el("p", { class: "lb-reason" }, `“${p.reason}”`));
   if (mode === "book" && p) {
-    const big = p.weight > 1;
-    out.push(action(big ? "smaller" : "bigger", big ? t("lb.isBig") : t("act.bigger"), big ? t("lb.isBigSub") : t("lb.biggerSub"),
-      () => { P.change(big ? t("done.smaller") : t("done.bigger"), pl => P.toggleBig(pl, id)); draw(); }, { on: big }));
+    if ((p.layout || "normal") === "normal") out.push(el("div", { class: "lb-size" },
+      el("span", { class: "lb-act-title" }, t("size.label")), sizeButtons(p, () => draw())));
     out.push(action("chapter", t("act.opener"), t("lb.openerSub"),
       () => { P.change(t("done.opener"), pl => P.setOpener(pl, B, id)); dropCurrent(); }));
     out.push(action("cover", plan.book.cover_photo === id ? t("lb.isCover") : t("act.cover"), t("lb.coverSub"),
-      () => { P.change(t("done.cover"), pl => { pl.book.cover_photo = id; }); draw(); }, { on: plan.book.cover_photo === id }));
+      () => { P.change(t("done.cover"), pl => P.setCover(pl, B, id)); draw(); }, { on: plan.book.cover_photo === id }));
     const others = plan.chapters.filter(c => c.id !== S.chapter);
     if (others.length) {
       const sel = el("select", { "aria-label": t("act.move") },

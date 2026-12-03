@@ -1,21 +1,36 @@
-// Changes to the book plan. Every change can be undone and is saved automatically shortly after.
+// Changes to the book plan. Every change can be undone and redone, and is saved by itself shortly
+// after. Undo also reaches the changes made before the page was opened: the server keeps those.
 
 import { api, bookApi } from "./api.js";
 import { toast } from "./dom.js";
 import { t } from "./i18n.js";
 
 let B = null;
-let undo = [];
+let undo = [];  // { label, json }: the plan before the change called label
+let redo = [];  // { label, json }: the plan after it
+let older = [];  // { id, label }: from before the page was opened, newest first
 let timer = null;
 let saving = null;
+let note = { label: "", undo: false };  // what the next save is about
 let rerender = () => {};
 const listeners = new Set();
+const historyListeners = new Set();
 export let status = "saved";  // saved | pending | saving | error
 
 export function attach(book, onChange) {
-  if (!B || B.name !== book.name) undo = [];
+  if (!B || B.name !== book.name) {
+    undo = [];
+    redo = [];
+    older = [];
+    const name = book.name;
+    api("GET", bookApi(name, "history")).then(r => {
+      if (B && B.name === name && !undo.length) older = r.steps;
+      tellHistory();
+    }).catch(() => { /* without it Undo covers this visit */ });
+  }
   B = book;
   rerender = onChange || (() => {});
+  tellHistory();
 }
 
 export function onStatus(fn) {
@@ -30,29 +45,71 @@ function setStatus(s) {
   listeners.forEach(fn => fn(s));
 }
 
+// What Undo and Redo would do now: { undo: label | null, redo: label | null } (a label may be empty)
+export function onHistory(fn) {
+  historyListeners.add(fn);
+  fn(historyState());
+  return () => historyListeners.delete(fn);
+}
+
+function historyState() {
+  const last = undo.length ? undo[undo.length - 1].label : older.length ? older[0].label : null;
+  return { undo: last, redo: redo.length ? redo[redo.length - 1].label : null };
+}
+
+function tellHistory() {
+  historyListeners.forEach(fn => fn(historyState()));
+}
+
 // change("Photo removed", plan => removePhoto(plan, id)) — applies, saves, offers Undo.
 export function change(label, fn, { quiet = false } = {}) {
-  undo.push(JSON.stringify(B.plan));
+  undo.push({ label, json: JSON.stringify(B.plan) });
   if (undo.length > 60) undo.shift();
+  redo = [];
   fn(B.plan);
-  scheduleSave();
+  scheduleSave({ label, undo: false });
   if (!quiet) toast(label, { action: t("undo"), onAction: undoLast });
+  tellHistory();
   rerender();
 }
 
-export function undoLast() {
-  const s = undo.pop();
-  if (!s) return;
-  B.plan = JSON.parse(s);
-  scheduleSave();
-  toast(t("undone"));
+export async function undoLast() {
+  let step = undo.pop();
+  if (!step && older.length) {
+    const first = older[0];
+    try {
+      step = { label: first.label, json: JSON.stringify(await api("GET", bookApi(B.name, `history/${first.id}`))) };
+      older = older.slice(1);
+    } catch (e) {
+      console.error(e);
+      return;
+    }
+  }
+  if (!step) return;
+  redo.push({ label: step.label, json: JSON.stringify(B.plan) });
+  restore(step.json, { label: "", undo: true }, step.label ? t("undone.what", { what: step.label }) : t("undone"));
+}
+
+export function redoLast() {
+  const step = redo.pop();
+  if (!step) return;
+  undo.push({ label: step.label, json: JSON.stringify(B.plan) });
+  restore(step.json, { label: step.label, undo: false }, step.label ? t("redone.what", { what: step.label }) : t("redone"));
+}
+
+function restore(json, saveNote, message) {
+  B.plan = JSON.parse(json);
+  scheduleSave(saveNote);
+  toast(message);
+  tellHistory();
   rerender();
 }
 
-function scheduleSave() {
+function scheduleSave(what) {
+  note = what;
   setStatus("pending");
   clearTimeout(timer);
-  timer = setTimeout(save, 600);
+  timer = setTimeout(save, 400);
 }
 
 export async function flush() {
@@ -66,15 +123,17 @@ export async function flush() {
 }
 
 export async function save() {
+  clearTimeout(timer);
   timer = null;
   setStatus("saving");
-  saving = api("POST", bookApi(B.name, "plan"), B.plan);
+  const q = note.undo ? "undo=1" : `label=${encodeURIComponent(note.label)}`;
+  saving = api("POST", bookApi(B.name, `plan?${q}`), B.plan);
   try {
     await saving;
     B.layout_outdated = true;
     B.print_outdated = true;
     B.release = null;
-    setStatus("saved");
+    if (status === "saving") setStatus("saved");  // a change made meanwhile stays pending
   } catch (e) {
     console.error(e);
     setStatus("error");
@@ -98,46 +157,115 @@ function sortByTime(c) {
   c.photos.sort((a, b) => (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : 0));
 }
 
+// A chapter's pages (photo ids per page): your own split and the pages as last laid out, kept in step
+// with the photos. How: ids of one page -> its new ids; empty pages go.
+function editPages(c, how) {
+  for (const key of ["pages", "laid_out"]) {
+    if (c[key]) c[key] = c[key].map(how).filter(pg => pg.length);
+  }
+}
+
+// The photo leaves its page; the page's own colour (kept under its first photo) goes to the next one
+function offPage(plan, c, id) {
+  const colour = (plan.book.page_colors || {})[id];
+  if (colour) {
+    const page = (c.pages || c.laid_out || []).find(pg => pg.includes(id)) || [];
+    const next = page.find(x => x !== id);
+    if (next) setPageColor(plan, next, colour);
+  }
+  setPageColor(plan, id, null);
+  editPages(c, pg => pg.filter(x => x !== id));
+}
+
 export function removePhoto(plan, id) {
   const c = chapterOf(plan, id);
   if (!c) return;
+  offPage(plan, c, id);
   c.photos = c.photos.filter(p => p.id !== id);
   c.alternatives = [id, ...c.alternatives.filter(x => x !== id)];
   c.excluded = [...new Set([...(c.excluded || []), id])];  // the photo-count slider leaves it out from now on
-  setPageColor(plan, id, null);
   setCrop(plan, id, null);
 }
 
-export function toggleBig(plan, id) {
+// small | normal | big. A size chosen by hand counts more than the weight from the selection.
+const WEIGHT = { small: 0.5, normal: 1.0, big: 1.8 };
+
+export const sizeOf = p => p.size || (p.weight > 1 ? "big" : p.weight < 1 ? "small" : "normal");
+
+export function setSize(plan, id, size) {
   const p = photoOf(plan, id);
   if (!p) return;
-  const big = p.weight > 1;
-  p.weight = big ? 1.0 : 1.8;
-  p.strong = !big;
+  p.size = size;
+  p.weight = WEIGHT[size];
+  p.strong = size === "big";
 }
 
+// Another photo in the place of this one. One that is already on a page changes places with it.
 export function swap(plan, book, id, other) {
+  if (id === other) return;
   const c = chapterOf(plan, id);
+  if (c && chapterOf(plan, other)) {
+    exchange(plan, id, other);
+    return;
+  }
   if (c) {
     const i = c.photos.findIndex(p => p.id === id);
-    c.photos[i] = { ...minimal(book, other, c.photos[i]), by_user: true };
+    const old = c.photos[i];
+    c.photos[i] = { ...minimal(book, other, old), size: old.size || null, layout: old.layout || "normal",
+      by_user: true, placed: true };
     c.alternatives = [id, ...c.alternatives.filter(x => x !== other)];
+    c.excluded = (c.excluded || []).filter(x => x !== other);
+    editPages(c, pg => pg.map(x => (x === id ? other : x)));
     const colour = (plan.book.page_colors || {})[id];  // the page keeps its colour
     if (colour) { setPageColor(plan, id, null); setPageColor(plan, other, colour); }
     setCrop(plan, id, null);  // another shot needs its own cut
+    sortByTime(c);
     return;
   }
   setCrop(plan, id, null);
   for (const ch of plan.chapters) {  // the chapter opener has other shots too
-    if (ch.divider.photo === id) ch.divider.photo = other;
+    if (ch.divider.photo !== id) continue;
+    const from = chapterOf(plan, other);
+    if (from && photoOf(plan, other)) {  // it is on a page: the old chapter photo takes its place there
+      swap(plan, book, other, id);
+      from.alternatives = from.alternatives.filter(x => x !== other);
+    }
+    ch.divider.photo = other;
   }
   if (plan.book.cover_photo === id) plan.book.cover_photo = other;
+}
+
+// Two photos on the pages change places (also across chapters); everything else stays where it is.
+export function exchange(plan, a, b) {
+  const ca = chapterOf(plan, a), cb = chapterOf(plan, b);
+  if (!ca || !cb || a === b) return;
+  const other = x => (x === a ? b : x === b ? a : x);
+  const pa = photoOf(plan, a), pb = photoOf(plan, b);
+  // the place keeps its size and layout, the photo its cut
+  const place = p => ({ size: p.size || null, weight: p.weight, strong: p.strong, layout: p.layout || "normal" });
+  const [atA, atB] = [place(pa), place(pb)];
+  Object.assign(pa, atB, { placed: true, by_user: true });
+  Object.assign(pb, atA, { placed: true, by_user: true });
+  if (ca !== cb) {
+    ca.photos = [...ca.photos.filter(p => p !== pa), pb];
+    cb.photos = [...cb.photos.filter(p => p !== pb), pa];
+    sortByTime(ca);
+    sortByTime(cb);
+  }
+  for (const c of new Set([ca, cb])) editPages(c, pg => pg.map(other));
+  const colours = plan.book.page_colors || {};  // a page keeps its colour
+  if (colours[a] || colours[b]) {
+    const [ka, kb] = [colours[a] || null, colours[b] || null];
+    setPageColor(plan, a, kb);
+    setPageColor(plan, b, ka);
+  }
 }
 
 export function setOpener(plan, book, id) {
   const c = chapterOf(plan, id);
   if (!c) return;
   const old = c.divider.photo;
+  offPage(plan, c, id);
   c.photos = c.photos.filter(p => p.id !== id);
   if (old) c.photos.push(minimal(book, old));
   sortByTime(c);
@@ -156,7 +284,9 @@ export function moveTo(plan, id, cid) {
   const from = chapterOf(plan, id), to = chapterById(plan, cid);
   if (!from || !to || from === to) return;
   const p = from.photos.find(x => x.id === id);
+  offPage(plan, from, id);
   from.photos = from.photos.filter(x => x.id !== id);
+  p.placed = false;
   to.photos.push(p);
   sortByTime(to);
 }
@@ -178,6 +308,28 @@ export function setFrame(plan, frame) {
 
 export function setBackground(plan, colour) {
   plan.book.background = colour;
+}
+
+// The cover: the colour of back and spine, whether the photo runs all round it, and what the spine shows then
+export function setCoverColor(plan, colour) {
+  plan.book.cover_color = colour;
+}
+
+export function setCoverWrap(plan, on) {
+  plan.book.cover_wrap = on;
+  if (plan.book.cover_photo) setCrop(plan, plan.book.cover_photo, null);  // another shape needs its own cut
+}
+
+export const LANDSCAPE = 1.2;  // photos at least this wide can run across the whole cover
+
+export function setCover(plan, book, id) {
+  plan.book.cover_photo = id;
+  const m = book.photos[id] || {};
+  if ((m.w || 3) / (m.h || 2) < LANDSCAPE) plan.book.cover_wrap = false;  // a portrait photo stays on the front
+}
+
+export function setCoverSpine(plan, spine) {
+  plan.book.cover_spine = spine;
 }
 
 export function setPageColor(plan, key, colour) {
@@ -208,23 +360,39 @@ export function setCrop(plan, id, xy) {
 // Which photos share a page: once you move a photo, the chapter keeps your split (photo ids per page)
 export function setPages(plan, cid, pages) {
   const c = chapterById(plan, cid);
-  if (c) c.pages = pages ? pages.filter(pg => pg.length) : null;
+  if (!c) return;
+  c.pages = pages ? pages.filter(pg => pg.length) : null;
+  if (!pages) {  // distributed anew
+    c.laid_out = [];
+    c.photos.forEach(p => { p.placed = false; });
+  }
 }
+
+// The pages as they are laid out now ({chapter id: photo ids per page}): the next layout keeps them
+export function adoptPages(plan, split) {
+  for (const c of plan.chapters) if (split[c.id]) c.laid_out = split[c.id];
+}
+
+export const ownPages = c => !!c.pages || c.photos.some(p => p.placed);
 
 // Move a photo onto another page of its chapter. split: the chapter's pages as shown, to: their index.
 export function moveToPage(plan, id, split, to) {
   const c = chapterOf(plan, id);
   if (!c || to < 0 || to >= split.length) return;
   const ts = pid => photoOf(plan, pid)?.ts || "";
+  offPage(plan, c, id);
   const pages = split.map(pg => pg.filter(x => x !== id));
+  photoOf(plan, id).placed = false;
   pages[to] = [...pages[to], id].sort((a, b) => (ts(a) < ts(b) ? -1 : ts(a) > ts(b) ? 1 : 0));
   setPages(plan, c.id, pages);
 }
 
 // normal | page (a page to itself) | spread (across both pages of a spread)
 export function setLayout(plan, id, layout) {
-  const p = photoOf(plan, id);
-  if (p) p.layout = layout;
+  const c = chapterOf(plan, id), p = photoOf(plan, id);
+  if (!p) return;
+  p.layout = layout;
+  if (layout !== "page") offPage(plan, c, id);  // it has no place among the others, or finds a new one
 }
 
 // Chapters in your own order: move one to index `to` (clamped), or put them back in date order

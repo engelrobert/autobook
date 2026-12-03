@@ -8,6 +8,8 @@ Fotobuch makes a first split of each chapter's photos into pages. autobook then
   * starts the book with a title page and puts every chapter page and panorama on a left
     page, facing what follows, by splitting or merging one page before it,
   * reaches the printer's page step by splitting or merging a page instead of adding a blank one.
+Pages that hold the same photos as in the last layout are settled: they stay as they are, and only
+change when a page more or less is needed and nothing else works as well.
 Page numbers count from 1 (the first page after the cover, a right-hand page); even = left.
 """
 
@@ -19,6 +21,8 @@ from autobook.export.fill import Box, page_cost
 
 MIN_GAIN = 0.01  # a move must improve the summed page cost by at least this much
 COUNT_WEIGHT = 0.02  # per squared photo away from the book's photos per page: pages stay alike in size
+SETTLED_COST = 0.25  # splitting or merging a page you have already seen must be worth this much more
+MOSTLY_NEW = 0.5  # a chapter with more changed pages than this is balanced as a whole again
 
 
 @dataclass
@@ -27,6 +31,7 @@ class Page:
     ids: list[str]  # Fotobuch photo ids
     chapter: str | None = None  # Fotobuch group of the chapter
     locked: bool = False  # your own page split or a page to itself: kept as it is
+    settled: bool = False  # the same photos as in the last layout
 
 
 @dataclass
@@ -36,6 +41,7 @@ class ChapterPages:
     pages: list[list[str]]  # photo ids per page, in book order
     custom: bool = False  # your own page split
     spreads: list[tuple[float, str, str]] = field(default_factory=list)  # (time, left page, right page)
+    settled: list[bool] = field(default_factory=list)  # per page: the same photos as in the last layout
 
 
 @dataclass
@@ -49,6 +55,7 @@ class Book:
     title: str | None = None
     per_page: float = 4.5  # photos per page the book aims for
     own_page: frozenset[str] = frozenset()
+    placed: frozenset[str] = frozenset()  # put at their place by hand: their pages are kept like your own split
     page_step: int = 1
     min_pages: int = 0
     max_pages: int = 0
@@ -72,11 +79,13 @@ def paginate(book: Book) -> Result:
 
     seq: list[Page] = [Page("title", [book.title])] if book.title else []
     for ch in book.chapters:
-        pages = _own_pages(ch, book.own_page)
+        pages = _own_pages(ch, book.own_page, book.placed)
         res.moves += balance(pages, cost, book.max_per_page)
         if ch.opener:
             seq.append(Page("opener", [ch.opener], ch.group))
         seq += _with_spreads(pages, ch, book.time)
+    if any(p.settled for p in seq):  # a page that came or went: first made up for in its own chapter
+        _sides(seq, book, cost, res)
     while book.min_pages and len(seq) < book.min_pages:  # a thin book spreads its photos over more pages
         if not _shift(seq, list(range(len(seq))), book, cost, res, +1, only=True):
             break
@@ -86,21 +95,24 @@ def paginate(book: Book) -> Result:
     return res
 
 
-def _own_pages(ch: ChapterPages, own: frozenset[str]) -> list[Page]:
+def _own_pages(ch: ChapterPages, own: frozenset[str], placed: frozenset[str] = frozenset()) -> list[Page]:
     """The chapter's photo pages; a photo with a page to itself splits its page in three."""
     out = []
-    for ids in ch.pages:
+    known = ch.settled if sum(ch.settled) >= (1 - MOSTLY_NEW) * len(ch.pages) else []
+    for k, ids in enumerate(ch.pages):
+        settled = k < len(known) and known[k]
         run: list[str] = []
         for i in ids:
             if i in own:
                 if run:
-                    out.append(Page("photos", run, ch.group, ch.custom))
-                out.append(Page("photos", [i], ch.group, True))
+                    out.append(Page("photos", run, ch.group, ch.custom or bool(placed & set(run))))
+                out.append(Page("photos", [i], ch.group, True, settled and len(ids) == 1))
                 run = []
             else:
                 run.append(i)
         if run:
-            out.append(Page("photos", run, ch.group, ch.custom))
+            out.append(Page("photos", run, ch.group, ch.custom or bool(placed & set(run)),
+                            settled and len(run) == len(ids)))
     return out
 
 
@@ -112,7 +124,8 @@ def balance(pages: list[Page], cost, max_per_page: int) -> int:
     while improved and moves < limit:
         improved = False
         for a, b in zip(pages, pages[1:]):
-            if a.locked or b.locked or a.chapter != b.chapter or a.kind != "photos" or b.kind != "photos":
+            if a.locked or b.locked or a.settled or b.settled or a.chapter != b.chapter \
+                    or a.kind != "photos" or b.kind != "photos":
                 continue
             now = cost(a.ids) + cost(b.ids)
             for na, nb in ((a.ids[:-1], a.ids[-1:] + b.ids), (a.ids + b.ids[:1], b.ids[1:])):
@@ -147,12 +160,13 @@ def _options(seg: list[int], seq: list[Page], cost, max_per_page: int, locked_ok
         if len(p.ids) >= 2:
             base = cost(p.ids)
             for cut in range(1, len(p.ids)):
-                opts.append((cost(p.ids[:cut]) + cost(p.ids[cut:]) - base, +1, k, cut))
+                opts.append((cost(p.ids[:cut]) + cost(p.ids[cut:]) - base + SETTLED_COST * p.settled, +1, k, cut))
         if k + 1 in seg:
             q = seq[k + 1]
             if q.kind == "photos" and q.chapter == p.chapter and (not q.locked or locked_ok) \
                     and len(p.ids) + len(q.ids) <= max_per_page:
-                opts.append((cost(p.ids + q.ids) - cost(p.ids) - cost(q.ids), -1, k, 0))
+                opts.append((cost(p.ids + q.ids) - cost(p.ids) - cost(q.ids)
+                             + SETTLED_COST * (p.settled + q.settled), -1, k, 0))
     return opts
 
 
@@ -164,7 +178,7 @@ def _apply(seq: list[Page], opt) -> None:
                         Page("photos", p.ids[cut:], p.chapter, p.locked)]
     else:
         q = seq.pop(k + 1)
-        p.ids = p.ids + q.ids
+        p.ids, p.settled = p.ids + q.ids, False
 
 
 def _shift(seq: list[Page], seg: list[int], book: Book, cost, res: Result, prefer: int = 0,
@@ -195,7 +209,7 @@ def _sides(seq: list[Page], book: Book, cost, res: Result) -> None:
         if p.kind in ("opener", "spread_l") and (k + 1) % 2 == 1:  # page number k + 1 is odd: a right page
             seg = list(range(start, k))
             near_max = book.max_pages and len(seq) + 1 > book.max_pages
-            if not _shift(seq, seg, book, cost, res, -1 if near_max else 0):
+            if not _shift(seq, seg, book, cost, res, -1 if near_max else +1 if len(seq) < book.min_pages else 0):
                 if p.kind == "spread_l" and k + 2 < len(seq) and seq[k + 2].kind == "photos" \
                         and seq[k + 2].chapter == p.chapter:
                     seq[k:k + 3] = [seq[k + 2], seq[k], seq[k + 1]]  # the panorama one page later

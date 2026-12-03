@@ -99,3 +99,41 @@ def test_a_thin_book_spreads_its_photos_before_blank_pages():
     res = paginate(book(chs, {}, page_step=2, min_pages=10))
     assert len(res.pages) == 10 and res.blanks == 0  # title, chapter page and 8 photo pages
     assert [i for ids in photo_pages(res) for i in ids] == [f"a{i}" for i in range(12)]
+
+
+def test_pages_that_did_not_change_stay_as_they_are():
+    # these pages would be balanced (see the first test); as pages of the last layout they stay
+    ids = [f"a{i}" for i in range(12)]
+    pages = [ids[:4], ids[4:6], ids[6:9], ids[9:]]
+    shapes = {i: PORT for i in ids[:4]}
+    ch = chapter("a", pages, settled=[True] * 4)
+    assert photo_pages(paginate(book([ch], shapes))) == pages
+    assert photo_pages(paginate(book([chapter("a", pages)], shapes))) != pages
+    # one page lost a photo: its neighbours still stay
+    fewer = [ids[:3], *pages[1:]]
+    assert photo_pages(paginate(book([chapter("a", fewer, settled=[False, True, True, True])], shapes))) == fewer
+
+
+def test_a_page_that_goes_is_made_up_for_inside_its_chapter():
+    a = [["a0", "a1", "a2"], ["a3", "a4", "a5"], ["a6", "a7"]]
+    b = [["b0", "b1"], ["b2", "b3", "b4"], ["b5", "b6", "b7"]]
+    full = paginate(book([chapter("a", a), chapter("b", b)], {}, page_step=2))
+    a2, b2 = photo_pages(full, "a"), photo_pages(full, "b")
+    res = paginate(book([chapter("a", a2[:-1], settled=[True] * (len(a2) - 1)),
+                         chapter("b", b2, settled=[True] * len(b2))], {}, page_step=2))
+    assert photo_pages(res, "b") == b2  # the other chapter is exactly as before
+    assert all(n % 2 == 0 for n, p in enumerate(res.pages, 1) if p.kind == "opener")
+    assert not any(p.kind == "blank" for p in res.pages)
+    # the same in a book that has just the printer's minimum of pages
+    n = len(full.pages)
+    res = paginate(book([chapter("a", a2[:-1], settled=[True] * (len(a2) - 1)),
+                         chapter("b", b2, settled=[True] * len(b2))], {}, page_step=2, min_pages=n))
+    assert len(res.pages) == n and photo_pages(res, "b") == b2 and len(photo_pages(res, "a")) == len(a2)
+
+
+def test_photos_placed_by_hand_keep_their_pages():
+    ids = [f"a{i}" for i in range(6)]
+    pages = [ids[:4], ids[4:]]
+    shapes = {i: PORT for i in ids[:4]}
+    res = paginate(book([chapter("a", pages)], shapes, placed=frozenset({"a1", "a5"})))
+    assert photo_pages(res) == pages

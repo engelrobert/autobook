@@ -37,6 +37,7 @@ from autobook.cluster.folders import clean_label
 from autobook.discover.favourites import FOLDER_WORDS
 from autobook.discover.walk import IMAGE_EXTS
 from autobook.export.profile import load_profile
+from autobook.plan import history
 from autobook.plan.models import BookPlan
 from autobook.settings import Work
 from autobook.thumbs import MID_SIZE, ensure_thumb, preview_of
@@ -51,6 +52,7 @@ QUESTIONS_META = "questions_meta.json"  # language of the saved questions, and w
 STATIC = re.compile(r"^(?:[a-z0-9_-]+/){0,2}[a-z0-9_.-]+\.(js|css|json|woff2|svg)$")
 MEDIA = {"js": "text/javascript", "css": "text/css", "json": "application/json", "woff2": "font/woff2",
          "svg": "image/svg+xml"}
+PAGE_FILE = re.compile(r"^pg-[0-9a-fx-]+\.jpg$")
 THUMB_SIZES = (320, MID_SIZE, 1024)
 DATE_NAME = re.compile(r"^\s*(\d{4})[-_.]?(\d{2})(?:[-_.]?(\d{2}))?"
                        r"(?:\s*(?:bis|to|–|-)\s*(?:(\d{4})[-_.]?)?(\d{2})(?:[-_.]?(\d{2}))?)?")
@@ -103,6 +105,17 @@ def freshness(work: Work) -> dict:
     layout_outdated = not pdf or _mtime(work.plan) > pdf or not template_current(project)
     return {"layout_outdated": layout_outdated,
             "print_outdated": layout_outdated or not final or final < pdf or not (work.root / RELEASE).exists()}
+
+
+def plan_now(work: Work) -> dict | None:
+    """The saved plan, with the pages as they are laid out now (they are not written into the plan
+    after each layout: that would make the layout look out of date)."""
+    plan, manifest = _read_json(work.plan), _read_json(work.manifest)
+    if plan and manifest and manifest.get("pages") and not freshness(work)["layout_outdated"]:
+        for ch in plan.get("chapters", []):
+            if ch["id"] in manifest["pages"]:
+                ch["laid_out"] = manifest["pages"][ch["id"]]
+    return plan
 
 
 def book_info(name: str, work: Work) -> dict:
@@ -489,7 +502,7 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
         return {"name": name, "info": info, "summary": summary, "suggest": suggest,
                 "questions": _read_json(work.questions), "brief": _read_json(work.brief),
                 "questions_meta": _read_json(work.root / QUESTIONS_META, {}),
-                "plan": _read_json(work.plan), "photos": photos, "cost": round(cost, 4),
+                "plan": plan_now(work), "photos": photos, "cost": round(cost, 4),
                 "gold": _read_json(work.root / "gold.json", {"favourites": []}),
                 "exported": manifest is not None, "ai_available": ai_ready(),
                 "job": running_job(name), "layout_outdated": info["layout_outdated"],
@@ -546,7 +559,7 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
         work = book(name)
         if not work.plan.exists():
             raise HTTPException(409, "no selection yet")
-        plan, brief = BookPlan.load(work.plan), _brief(work)
+        plan, brief = BookPlan.model_validate(plan_now(work)), _brief(work)
         chapter = body.get("chapter")
         if chapter is not None and chapter not in {c.id for c in plan.chapters}:
             raise HTTPException(422, "unknown chapter")
@@ -633,11 +646,13 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
                 ai = ai_for(work, brief.effort) if brief.use_ai else None
                 plan = build_plan(work, brief, ai=ai, profile=brief.profile, batch=False, progress=progress)
                 plan.save(work.plan, work.plan_history)
+                history.clear(work.plan_history)
             return json.loads(work.plan.read_text(encoding="utf-8"))
         return start_job(make, name, "select")
 
     @app.post("/api/books/{name}/plan")
-    def save_plan(name: str, body: dict = Body(...), _=Depends(auth)):
+    def save_plan(name: str, body: dict = Body(...), label: str = "", undo: bool = False, _=Depends(auth)):
+        """label: what was changed (for Undo). undo: the plan is an earlier version again."""
         work = book(name)
         cat = Catalog(work.catalog)
         try:  # photos added in the UI arrive as {id, ...}; fill the rest from the catalog
@@ -657,8 +672,24 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
         except Exception as e:
             raise HTTPException(422, f"invalid plan: {e}") from e
         with lock(name):
-            plan.save(work.plan, work.plan_history)
+            before = plan_now(work)
+            if undo:
+                history.back_to(work.plan_history, plan)
+            elif before and history.signature(BookPlan.model_validate(before)) != history.signature(plan):
+                history.push(work.plan_history, before, label)
+            plan.save(work.plan)
         return {"ok": True, "photos": plan.photo_count()}
+
+    @app.get("/api/books/{name}/history")
+    def undo_steps(name: str, _=Depends(auth)):
+        return {"steps": history.steps(book(name).plan_history)}
+
+    @app.get("/api/books/{name}/history/{entry}")
+    def undo_version(name: str, entry: str, _=Depends(auth)):
+        plan = history.version(book(name).plan_history, entry)
+        if plan is None:
+            raise HTTPException(404, "no such version")
+        return plan
 
     @app.post("/api/books/{name}/export")
     def do_export(name: str, body: dict = Body(default={}), _=Depends(auth)):
@@ -685,7 +716,8 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
                                                 target=target)
                         if not added:  # nothing left to add: the blank pages stay
                             break
-                        plan.save(work.plan, work.plan_history)
+                        history.push(work.plan_history, _read_json(work.plan), "")
+                        plan.save(work.plan)
                         r = export(plan, work, profile=None, progress=progress)
                         filled += len(added)
                     if filled:
@@ -824,29 +856,24 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
     def pages(name: str, _=Depends(auth)):
         from urllib.parse import quote
 
-        from autobook.web.previews import page_index, page_sizes, render_pages
+        from autobook.web.previews import page_index, render_pages
 
         work = book(name)
         with lock(name):
-            folder = render_pages(work)
-        if folder is None:
-            return {"pages": []}
-        idx = page_index(work, page_sizes(folder))
-        stamp = folder.name
-        for i, p in enumerate(idx):
-            p["image"] = f"/api/books/{quote(name)}/page/{stamp}/{i}.jpg"
+            drawn = render_pages(work)
+            idx = page_index(work, drawn) if drawn else []
+        for p, d in zip(idx, drawn):  # the address changes only when the page does
+            p["image"] = f"/api/books/{quote(name)}/page/{d['file']}"
         return {"pages": idx}
 
-    @app.get("/api/books/{name}/page/{stamp}/{i}.jpg")
-    def page_image(name: str, stamp: str, i: int, _=Depends(auth)):
+    @app.get("/api/books/{name}/page/{file}")
+    def page_image(name: str, file: str, _=Depends(auth)):
         from autobook.web.previews import PREVIEWS
 
-        if not stamp.isdigit():
+        p = book(name).root / PREVIEWS / file
+        if not PAGE_FILE.match(file) or not p.exists():
             raise HTTPException(404)
-        p = book(name).root / PREVIEWS / stamp / f"page-{i:03d}.jpg"
-        if not p.exists():
-            raise HTTPException(404)
-        return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "max-age=86400"})
+        return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "max-age=86400, immutable"})
 
     @app.get("/api/books/{name}/siblings/{pid}")
     def sibling_shots(name: str, pid: str, _=Depends(auth)):

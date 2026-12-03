@@ -55,11 +55,12 @@ It speaks German and English (switch at the top right; a new language is one mor
    (else by date). Favourite and camera folders inside them don't count as chapters. With AI they get
    titles of their own, the folder name being the strongest hint (and always one of the choices later).
 3. **Selection**: the chosen photos per chapter in their own shape. Click one to see it large (← →, Esc) and
-   make it bigger, use it as chapter photo or cover, move it, take it out, or swap it for another shot of
-   the same moment. Titles and subtitles (of the book and each chapter) change by clicking them, or
+   make it smaller or bigger, use it as chapter photo or cover, move it, take it out, or swap it for another
+   shot of the same moment. Titles and subtitles (of the book and each chapter) change by clicking them, or
    *Titel neu vorschlagen* (with AI) offers three new ones each in a tone of your choice (plain, warm,
    playful, poetic) – for the whole book or one chapter – and you pick; the cover is chosen from candidates. Everything is saved
-   by itself, and every change can be undone.
+   by itself. The *Rückgängig* / *Wiederholen* buttons (also Ctrl+Z, Ctrl+Y) undo and redo changes, here and in
+   the Book step; undoing also works after a restart (the last 50 changes).
    - **Chapter order**: ↑ / ↓ next to a chapter title move it, or drag it by its handle in the chapter list
      (arrow keys on the handle work too). *Nach Datum sortieren* puts them back in date order. The book is laid
      out in your order, and pages you arranged by hand move along with their chapter.
@@ -71,11 +72,20 @@ It speaks German and English (switch at the top right; a new language is one mor
      must-have favourites or photos you put in or took out yourself.
    - **Fotos hinzufügen** under a chapter shows every photo of its days (or of the whole trip), marked when
      it is in the book, a favourite, blurry or like one in the book; tick several and add them at once.
-4. **Book**: the laid-out pages as spreads, laid out again by themselves after changes. Click a photo on a page
-   to swap, enlarge or remove it, or to choose its cut: drag the photo inside its space (or use the arrow
-   keys) to decide which part is cut away – also for the cover and full-page chapter photos. Move a photo to
-   the previous or next page, or drag it onto the other page of the spread; the chapter then keeps your page
-   split ("Seiten automatisch verteilen" gives it back to autobook). "Ganze Seite" gives a photo a page to
+4. **Book**: the laid-out pages as spreads. After a change only the pages concerned are worked out and drawn
+   again (a few seconds); all others stay exactly as they are. Click a photo on a page to swap, resize or
+   remove it, or to choose its cut: drag the photo inside its space (or use the arrow keys) to decide which
+   part is cut away – also for the cover and full-page chapter photos.
+   - **Sizes**: *Kleiner*, *Normal*, *Größer*. The page stays full: another photo takes the space (or gives it).
+     Photos of that page may then be trimmed up to 25 % instead of the usual 15 %; when the page can't follow,
+     autobook says so.
+   - **Swapping**: *Foto austauschen …* puts any photo of the trip in this one's place; one that is already in
+     the book changes places with it. Or drag a photo onto another one: on the same page they change places,
+     on another page you are asked whether they change places or the photo moves there.
+   - **Cover**: *Umschlag* chooses the colour of back cover and spine, or lets a landscape photo run across
+     back, spine and front (with the spine as part of the photo or in a colour of its own).
+   Move a photo to the previous or next page, or drag it to a free spot of the other page; the chapter then
+   keeps your page split ("Seiten automatisch verteilen" gives it back to autobook). "Ganze Seite" gives a photo a page to
    itself, "Über beide Seiten" lets a wide photo run across a spread as a panorama. Under the spread: the
    same photo-count slider, the frame around the photos (none / narrow / wide, the same on every page) and
    the book's colour; the palette button on a page gives that page its own colour.
@@ -99,8 +109,8 @@ with defaults: `autobook all ~/Pictures/Portugal2026 --work portugal --offline`.
 `autobook demo-photos demo && autobook all demo --work demo-book --offline`.
 
 The Fotobuch project lives in `<work>/fotobuch/book`; open it with `fotobuch-gui` to swap photos between
-pages or change weights. Laying out again after review changes updates the project in place and keeps which
-photo is on which page, but autobook arranges every photo page anew so it fills the frame (slot edits made
+pages or change weights. Laying out again after review changes updates the project in place and keeps pages
+whose photos did not change, but autobook arranges every photo page anew so it fills the frame (slot edits made
 in Fotobuch are replaced); a new cover photo replaces the old one in place. If nobody edited the
 layout in Fotobuch and many photos changed (more than 20 and 15 %), the pages are laid out from scratch
 instead, which is faster and better balanced (`--fresh` forces that). After `fotobuch rebuild --all` run

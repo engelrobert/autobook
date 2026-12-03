@@ -16,6 +16,7 @@ After a full `fotobuch rebuild --all`, `autobook fix-dividers` lays the pages ou
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
@@ -24,21 +25,34 @@ import re
 import shutil
 import stat
 import subprocess
+import threading
 import unicodedata
 from dataclasses import dataclass, field
+from datetime import datetime
 from importlib import resources
 from pathlib import Path
 
 from ruamel.yaml import YAML
 
 from autobook.catalog import Catalog
-from autobook.export.fill import MAX_TRIM, page_box, refit_layout, to_auto
+from autobook.export.fill import MAX_TRIM, SIZE_TARGET, page_box, refit_layout
 from autobook.export.paginate import Book, ChapterPages, paginate
 from autobook.export.profile import Profile, load_profile
+from autobook.export.signature import page_signatures
 from autobook.export.style import FRAME_MM, OPENER_PREFIX, paint, rgb
 from autobook.i18n import format_range
 from autobook.plan.models import BookPlan, Chapter, PlanPhoto
-from autobook.render.pages import COVER_SCRIM, OPENER_SHADE, hero_crop, page_pixels, plain_background, spread_halves
+from autobook.render.pages import (
+    COVER_SCRIM,
+    OPENER_SHADE,
+    WRAP_FOOT,
+    WRAP_SPINE,
+    hero_crop,
+    page_pixels,
+    plain_background,
+    spread_halves,
+    wrap_cover,
+)
 from autobook.settings import Work, fotobuch_bin, no_window
 from autobook.thumbs import open_upright
 
@@ -125,6 +139,39 @@ def remove_project(project_dir: Path) -> None:
     shutil.rmtree(project_dir, onexc=writable_and_retry)
 
 
+class Made:
+    """What the generated images were made from, so an unchanged one is not made again.
+    Written only when the whole export worked: after a failed one everything is made again."""
+
+    VERSION = 1  # raise it when the same inputs give another image
+
+    def __init__(self, work: Work):
+        self.path = work.render / "made.json"
+        try:
+            self.old = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            self.old = {}
+        self.keys: dict[str, str] = {}
+        self.changed: set[str] = set()
+
+    def make(self, names: list[str], files: list[Path], what: list, fn) -> None:
+        """Call fn() unless these files (known as names) were already made from `what`."""
+        key = hashlib.sha1(json.dumps([self.VERSION, what], default=str).encode()).hexdigest()
+        if any({**self.old, **self.keys}.get(n) != key for n in names) or not all(f.exists() for f in files):
+            fn()
+            self.changed.update(names)
+        self.keys.update(dict.fromkeys(names, key))
+
+    def save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps(self.keys, indent=1), encoding="utf-8")
+
+
+def _stamp(path: str | Path) -> list:
+    st = os.stat(path)
+    return [str(path), st.st_mtime_ns, st.st_size]
+
+
 def link_or_copy(src: Path, dst: Path) -> None:
     """Hard link (no extra space), copy when linking is impossible (other drive, FAT, …)."""
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -147,49 +194,74 @@ def cover_config(profile: Profile, plan: BookPlan) -> dict:
     margin all round becomes the cover's bleed and the spine is fixed. Else the profile's estimate."""
     c = profile.cover
     size = plan.book.cover_size if profile.cover_typed else None
+    mode = "spread-full" if plan.book.cover_wrap else c.get("mode", "front-full")
     if size:
-        return {"front_back_width_mm": size.width_mm - 2 * size.margin_mm,
+        return {"mode": mode, "front_back_width_mm": size.width_mm - 2 * size.margin_mm,
                 "height_mm": size.height_mm - 2 * size.margin_mm, "bleed_mm": size.margin_mm,
                 "spine_mode": "fixed", "spine_width_mm": size.spine_mm, "spine_clearance_mm": SPINE_CLEARANCE_MM}
-    return {"front_back_width_mm": float(c["front_back_width_mm"]), "height_mm": float(c["height_mm"]),
+    return {"mode": mode, "front_back_width_mm": float(c["front_back_width_mm"]), "height_mm": float(c["height_mm"]),
             "bleed_mm": float(c.get("bleed_mm", profile.bleed_mm)), "spine_mode": "auto",
             "spine_mm_per_10_pages": float(c.get("spine_mm_per_10_pages", 1.0)),
             "spine_clearance_mm": SPINE_CLEARANCE_MM}
 
 
-def cover_photo_px(cfg: dict, dpi: float) -> tuple[int, int]:
-    """Pixels of the front cover photo as the template draws it: Fotobuch's slot (from the spine's
-    clearance to the outer edge) and the bleed on its three outer sides."""
+def cover_spine(cfg: dict, pages: int) -> tuple[float, float, float]:
+    """Where the spine starts and ends and how wide the whole cover is (mm, without bleed), like the template."""
+    fb = cfg["front_back_width_mm"]
+    if cfg["spine_mode"] == "fixed":
+        return (fb - cfg["spine_width_mm"]) / 2, (fb + cfg["spine_width_mm"]) / 2, fb
+    spine = pages / 10 * cfg["spine_mm_per_10_pages"]
+    return fb / 2, fb / 2 + spine, fb + spine
+
+
+def cover_photo_px(cfg: dict, dpi: float, pages: int = 0) -> tuple[int, int]:
+    """Pixels of the cover photo as the template draws it: Fotobuch's slot (from the spine's
+    clearance to the outer edge) and the bleed on its three outer sides; all round: the whole cover
+    (its spine grows with the page count)."""
+    if cfg.get("mode") == "spread-full":
+        total = cover_spine(cfg, pages)[2] + 2 * cfg["bleed_mm"]
+        return round(total / 25.4 * dpi), round((cfg["height_mm"] + 2 * cfg["bleed_mm"]) / 25.4 * dpi)
     spine = cfg["spine_width_mm"] / 2 if cfg["spine_mode"] == "fixed" else 0.0  # auto: the spine starts at the middle
     w = cfg["front_back_width_mm"] / 2 - spine - cfg["spine_clearance_mm"] + cfg["bleed_mm"]
     h = cfg["height_mm"] + 2 * cfg["bleed_mm"]
     return round(w / 25.4 * dpi), round(h / 25.4 * dpi)
 
 
-def stage_cover(plan: BookPlan, work: Work, cat: Catalog, size: tuple[int, int], name: str = "cover.jpg") -> dict:
-    """The front cover photo, cut to its place on the cover (your cut or the faces kept in view) and
-    darker at the top under the white title. Returns the cover info for the manifest."""
+def stage_cover(plan: BookPlan, work: Work, cat: Catalog, cfg: dict, dpi: float, pages: int, made: Made,
+                name: str = "cover.jpg") -> dict:
+    """The cover photo, cut to its place on the cover (your cut or the faces kept in view) and darker
+    at the top under the white title. Returns the cover info for the manifest."""
     from autobook.ai.focus import known_focus
 
-    row = cat.photo(plan.book.cover_photo) if plan.book.cover_photo else None
+    pid = plan.book.cover_photo
+    row = cat.photo(pid) if pid else None
     if not row:
         return {}
     dst = work.staging / COVER_GROUP / name
-    tmp = dst.with_name("new-" + name)
-    hero_crop(row["path"], tmp, size, plan.book.crops.get(plan.book.cover_photo),
-              known_focus(cat).get(plan.book.cover_photo), COVER_SCRIM, top=True)
-    os.replace(tmp, dst)  # also breaks a hard link to an original instead of writing through it
-    return {"plan_id": plan.book.cover_photo, "fid": f"{COVER_GROUP}/{name}"}
+    crop, focus, size = plan.book.crops.get(pid), known_focus(cat).get(pid), cover_photo_px(cfg, dpi, pages)
+    wrap = cfg.get("mode") == "spread-full"
+    x0, x1, total = cover_spine(cfg, pages)
+    b, full = cfg["bleed_mm"], total + 2 * cfg["bleed_mm"]
+    spine = ((x0 + b) / full, (x1 + b) / full) if wrap and plan.book.cover_spine == "photo" else None
+
+    def make():
+        tmp = dst.with_name("new-" + name)
+        if wrap:
+            wrap_cover(row["path"], tmp, size, spine, full, crop, focus)
+        else:
+            hero_crop(row["path"], tmp, size, crop, focus, COVER_SCRIM, top=True)
+        os.replace(tmp, dst)  # also breaks a hard link to an original instead of writing through it
+
+    made.make([COVER_GROUP], [dst], [_stamp(row["path"]), size, crop, focus, COVER_SCRIM, name,
+                                     *([WRAP_FOOT, WRAP_SPINE, spine] if wrap else [])], make)
+    return {"plan_id": pid, "fid": f"{COVER_GROUP}/{name}"}
 
 
-def source_regex(group: str, filename: str) -> str:
-    """Regex matching a staged file's source path, for fotobuch remove/place."""
-    return re.escape(group) + r"[\\/]" + re.escape(filename) + "$"
-
-
-def any_regex(patterns: list[str], chunk: int = 40) -> list[str]:
-    """Join source regexes into alternations, in chunks that keep command lines short (Windows)."""
-    return ["(?:" + "|".join(patterns[i:i + chunk]) + ")" for i in range(0, len(patterns), chunk)]
+def add_files(fb: Fotobuch, project_dir: Path, files: list[Path], *flags: str, chunk: int = 40) -> None:
+    """`fotobuch add` for single files (their folder is the group), in chunks that keep command lines
+    short (Windows). A whole folder would also bring back photos that were taken out of the book."""
+    for i in range(0, len(files), chunk):
+        fb.run(["add", *flags, *files[i:i + chunk]], project_dir)
 
 
 def project_sha(project_dir: Path) -> str:
@@ -205,10 +277,49 @@ def _yaml() -> YAML:
     return y
 
 
-def load_state(project_dir: Path):
+_loaded: dict[str, tuple] = {}  # the last project file read (reading a big one takes a second)
+_loading = threading.Lock()
+
+
+def read_state(project_dir: Path):
+    """The project file, to look at only: the same object is handed out until the file changes."""
     path = project_dir / f"{PROJECT}.yaml"
-    with open(path, encoding="utf-8") as f:
-        return _yaml().load(f)
+    with _loading:
+        stamp = _file_stamp(path)
+        if str(path) not in _loaded or _loaded[str(path)][0] != stamp:
+            with open(path, encoding="utf-8") as f:
+                data = _yaml().load(f)
+            _loaded.clear()
+            _loaded[str(path)] = (stamp, data)
+        return _loaded[str(path)][1]
+
+
+def _file_stamp(path: Path) -> tuple:
+    st = path.stat()
+    return st.st_mtime_ns, st.st_size, st.st_ino
+
+
+def _remember(project_dir: Path, data) -> None:
+    """data was just saved and is not changed any more: no need to read it again, unless Fotobuch changes the file."""
+    path = project_dir / f"{PROJECT}.yaml"
+    with _loading:
+        _loaded.clear()
+        _loaded[str(path)] = (_file_stamp(path), data)
+
+
+def load_state(project_dir: Path):
+    """The project file, to change and save."""
+    data = read_state(project_dir)
+    # ruamel's timestamps lose their time zone when copied: the copy shares them (nothing changes them)
+    return copy.deepcopy(data, {id(t): t for t in _stamps_in(data)})
+
+
+def _stamps_in(node):
+    if isinstance(node, datetime):
+        yield node
+    elif isinstance(node, (dict, list)):
+        for x in node.values() if isinstance(node, dict) else node:
+            yield from _stamps_in(x)
 
 
 def save_state(project_dir: Path, data) -> None:
@@ -254,11 +365,15 @@ class Generated:
     spreads: dict[str, list[tuple[float, str, str]]] = field(default_factory=dict)  # group -> (time, left, right)
 
 
+def _plain(made: Made, name: str, dst: Path, px: tuple[int, int], paper: tuple[int, int, int]) -> None:
+    made.make([name], [dst], ["plain", name, px, paper], lambda: plain_background(dst, px, paper))
+
+
 TITLE_PAGE = "ab_title.jpg"
 
 
 def render_generated(plan: BookPlan, work: Work, profile: Profile, cat: Catalog,
-                     groups: dict[str, str]) -> Generated:
+                     groups: dict[str, str], made: Made) -> Generated:
     """Full pages made by autobook: the title page, chapter pages (the hero photo cropped to the
     full page, or plain paper in the page colour) and panoramas across two pages."""
     from autobook.ai.focus import known_focus
@@ -267,7 +382,8 @@ def render_generated(plan: BookPlan, work: Work, profile: Profile, cat: Catalog,
     focus = known_focus(cat)
     gen = Generated()
     dst = work.render / TITLE_PAGE
-    gen.files[TITLE_PAGE] = plain_background(dst, px, rgb(paint(plan.book.background)["bg"]))
+    _plain(made, TITLE_PAGE, dst, px, rgb(paint(plan.book.background)["bg"]))
+    gen.files[TITLE_PAGE] = dst
     gen.title = TITLE_PAGE
     gen.info[TITLE_PAGE] = {"kind": "divider", "style": "plain", "title": plan.book.title,
                             "subtitle": plan.book.subtitle,
@@ -279,9 +395,11 @@ def render_generated(plan: BookPlan, work: Work, profile: Profile, cat: Catalog,
             if p.layout != "spread":
                 continue
             left, right = f"ab_pano_{p.id}_l.jpg", f"ab_pano_{p.id}_r.jpg"
+            halves, crop, at = [work.render / left, work.render / right], plan.book.crops.get(p.id), focus.get(p.id)
             try:
-                spread_halves(p.path, work.render / left, work.render / right, px, spread_w,
-                              plan.book.crops.get(p.id), focus.get(p.id))
+                made.make([left, right], halves, ["spread", _stamp(p.path), px, spread_w, crop, at],
+                          lambda p=p, halves=halves, crop=crop, at=at:
+                          spread_halves(p.path, *halves, px, spread_w, crop, at))
             except Exception:  # a broken file must not stop the export: the photo is left out
                 continue
             for name in (left, right):
@@ -296,14 +414,16 @@ def render_generated(plan: BookPlan, work: Work, profile: Profile, cat: Catalog,
         paper = rgb(paint(plan.book.page_colors.get(OPENER_PREFIX + ch.id, plan.book.background))["bg"])
         try:
             if style == "hero" and ch.divider.photo and cat.photo(ch.divider.photo):
-                hero_crop(cat.photo(ch.divider.photo)["path"], dst, px, plan.book.crops.get(ch.divider.photo),
-                          focus.get(ch.divider.photo), OPENER_SHADE)
+                src = cat.photo(ch.divider.photo)["path"]
+                crop, at = plan.book.crops.get(ch.divider.photo), focus.get(ch.divider.photo)
+                made.make([name], [dst], ["hero", _stamp(src), px, crop, at, OPENER_SHADE],
+                          lambda src=src, dst=dst, crop=crop, at=at: hero_crop(src, dst, px, crop, at, OPENER_SHADE))
             else:
                 style = "plain"
-                plain_background(dst, px, paper)
+                _plain(made, name, dst, px, paper)
         except Exception:  # a broken hero file must not stop the export
             style = "plain"
-            plain_background(dst, px, paper)
+            _plain(made, name, dst, px, paper)
         gen.files[name] = dst
         gen.dividers.append((groups[ch.id], name))
         gen.info[name] = {"kind": "divider", "style": style, "title": ch.title, "subtitle": ch.subtitle,
@@ -356,7 +476,10 @@ def write_sidecar(project_dir: Path, plan: BookPlan, gen: Generated, extra_end: 
         "crops": photo_crops(plan, photos or {}),
         "focus": photo_focus(photos or {}, focus or {}),
         "cover": {"title": plan.book.title, "subtitle": plan.book.subtitle, "dates": dates,
-                  "back_text": f"{plan.book.title} · {dates}", "scrim": True},
+                  "back_text": f"{plan.book.title} · {dates}", "scrim": True, **paint(plan.book.cover_color),
+                  # black on white as ever, else the colour's own ink
+                  "spine_ink": "#000000" if plan.book.cover_color == "white" else paint(plan.book.cover_color)["ink"],
+                  "wrap": plan.book.cover_wrap, "spine": plan.book.cover_spine},
         "dividers": dividers,
         "fullpage": full,
     }
@@ -468,14 +591,18 @@ def _stage(plan: BookPlan, work: Work) -> tuple[dict, dict[str, str]]:
     return photos, groups
 
 
-def _stage_generated(gen: Generated, work: Work) -> None:
+def _stage_generated(gen: Generated, work: Work, made: Made) -> list[Path]:
+    """Put the generated images that are new or changed where Fotobuch takes them from; returns those."""
     gdir = work.staging / GEN_GROUP
     gdir.mkdir(parents=True, exist_ok=True)
+    out = []
     for name, src in gen.files.items():
         dst = gdir / name
-        if dst.exists():
-            dst.unlink()
-        shutil.copy2(src, dst)
+        if name in made.changed or not dst.exists():
+            dst.unlink(missing_ok=True)
+            shutil.copy2(src, dst)
+            out.append(dst)
+    return out
 
 
 def _sort_keys(plan: BookPlan, groups: dict[str, str]) -> dict[str, str]:
@@ -486,13 +613,18 @@ def _sort_keys(plan: BookPlan, groups: dict[str, str]) -> dict[str, str]:
     return {groups[ch.id]: k for ch, k in zip(plan.chapters, keys)}
 
 
-def book_pages(data, plan: BookPlan, photos: dict[str, dict], gen: Generated, profile: Profile) -> Book:
-    """What paginate needs: Fotobuch's first split into pages per chapter (or your own split),
-    photo shapes and times, the generated pages and the printer's page rules."""
+def book_pages(data, plan: BookPlan, photos: dict[str, dict], gen: Generated, profile: Profile,
+               seen: frozenset = frozenset(), laid_out: str = "use") -> Book:
+    """What paginate needs: the pages per chapter (your own split; else the pages as last laid out;
+    else Fotobuch's first split), photo shapes and times, the generated pages and the printer's page rules.
+    seen: the pages of the last layout (sets of photo ids): they are kept as they are.
+    laid_out: "use" the plan's pages as last laid out, only where they hold "exactly" the chapter's
+    photos (a layout from scratch), or "ignore" them (the pages are wanted anew)."""
     cfg = data["config"]["book"]
     files = {str(f["id"]): f for g in data["photos"] for f in g["files"]}
     most = int(data["config"].get("book_layout_solver", {}).get("photos_per_page_max", 6))
     fid_of = {pid: v["fid"] for pid, v in photos.items() if v["fid"] in files}
+    pid_of = {fid: pid for pid, fid in fid_of.items()}
     time = {fid: _secs(str(f["timestamp"])) for fid, f in files.items() if f.get("timestamp")}
     known = set(fid_of.values())
     by_group: dict[str, list[list[str]]] = {}
@@ -503,10 +635,17 @@ def book_pages(data, plan: BookPlan, photos: dict[str, dict], gen: Generated, pr
     chapters = []
     for ch, (group, opener) in zip(plan.chapters, gen.dividers):
         mine = [fid_of[p.id] for p in ch.photos if p.id in fid_of]
+        held = {i for pg in ch.laid_out or [] for i in pg}
+        kept = seen
         if ch.pages:  # your own split: photos that left the chapter drop out
             pages = [[fid_of[i] for i in pg if i in fid_of and fid_of[i] in mine] for pg in ch.pages]
+        elif ch.laid_out and (laid_out == "use" or (laid_out == "exactly" and held == {pid_of[f] for f in mine})):
+            pages = [[fid_of[i] for i in pg if i in fid_of and fid_of[i] in mine] for pg in ch.laid_out]
+            kept = frozenset(frozenset(pg) for pg in ch.laid_out)
         else:
             pages = [[i for i in pg if i in mine] for pg in by_group.get(group, [])]
+            if ch.laid_out == []:  # this chapter's pages are wanted anew
+                kept = frozenset()
         pages = [pg for pg in pages if pg]
         placed = {i for pg in pages for i in pg}
         for fid in mine:  # new in the chapter: onto the page whose photos are closest in time
@@ -520,7 +659,8 @@ def book_pages(data, plan: BookPlan, photos: dict[str, dict], gen: Generated, pr
                 pages.append([fid])
         pages = [part for pg in pages for part in _split_full(pg, most)]  # many new photos: more pages
         chapters.append(ChapterPages(group=group, opener=f"{GEN_GROUP}/{opener}", pages=pages,
-                                     custom=bool(ch.pages), spreads=gen.spreads.get(group, [])))
+                                     custom=bool(ch.pages), spreads=gen.spreads.get(group, []),
+                                     settled=[frozenset(pid_of[i] for i in pg) in kept for pg in pages]))
     return Book(
         chapters=chapters,
         shape={fid: (f["width_px"] / f["height_px"], float(f.get("area_weight", 1.0))) for fid, f in files.items()},
@@ -529,6 +669,7 @@ def book_pages(data, plan: BookPlan, photos: dict[str, dict], gen: Generated, pr
         max_per_page=most,
         title=f"{GEN_GROUP}/{gen.title}" if gen.title else None, per_page=plan.book.photos_per_page,
         own_page=frozenset(fid_of[p.id] for p in plan.all_photos() if p.layout == "page" and p.id in fid_of),
+        placed=frozenset(fid_of[p.id] for p in plan.all_photos() if p.placed and p.id in fid_of),
         page_step=int(profile.print.get("page_count_step", 1) or 1),
         min_pages=int(profile.print.get("page_count_min", 0) or 0),
         max_pages=int(profile.print.get("page_count_max", 0) or 0))
@@ -541,12 +682,21 @@ def _split_full(ids: list[str], most: int) -> list[list[str]]:
     return [ids[i:i + size] for i in range(0, len(ids), size)]
 
 
-def _finish(plan, work, profile, fb, project_dir, gen, cat, warnings, photos) -> tuple[int, Path, int]:
+@dataclass
+class Finished:
+    pages: int  # inner pages
+    pdf: Path
+    blank: int
+    manifest: dict  # what the next layout and the previews need: fits, pages, sigs
+
+
+def _finish(plan, work, profile, fb, project_dir, data, gen, cat, made, warnings, photos, *,
+            seen: frozenset = frozenset(), laid_out: str = "use", fits: dict | None = None,
+            spaces: list[tuple[list[str], list]] = ()) -> Finished:
     """Decide the pages (paginate), add blank pages only where nothing else works, fill every
-    photo page evenly, write the sidecar, build. Returns (inner pages, preview PDF, blank pages)."""
-    data = load_state(project_dir)
+    photo page evenly, write the sidecar, build. spaces: the pages before (photos and their slots)."""
     _check_generated(data, gen)
-    book = book_pages(data, plan, photos, gen, profile)
+    book = book_pages(data, plan, photos, gen, profile, seen, laid_out)
     res = paginate(book)
     blanks = [f"ab_blank_{i + 1}.jpg" for i in range(sum(p.kind == "blank" for p in res.pages) + res.blanks)]
     if res.blanks:
@@ -557,17 +707,30 @@ def _finish(plan, work, profile, fb, project_dir, gen, cat, warnings, photos) ->
         px = page_pixels(profile.page_width_mm, profile.page_height_mm, profile.bleed_mm, profile.dpi)
         paper = rgb(paint(plan.book.background)["bg"])
         for b in blanks:
-            gen.files[b] = plain_background(work.render / b, px, paper)  # like the photo pages around them
-        _stage_generated(gen, work)
-        fb.run(["add", "--update", work.staging / GEN_GROUP], project_dir)
-        data = load_state(project_dir)
+            gen.files[b] = work.render / b
+            _plain(made, b, gen.files[b], px, paper)  # like the photo pages around them
+        data = _add_generated(fb, project_dir, data, gen, work, made, blanks)
         _check_generated(data, gen)
+    if plan.book.cover_wrap:  # its spine, and with it the whole cover, is as wide as the book is thick
+        staged = next((Path(str(f["source"])) for g in data["photos"] if g["group"] == COVER_GROUP
+                       for f in g["files"]), None)
+        made.changed.discard(COVER_GROUP)
+        if staged:
+            stage_cover(plan, work, cat, cover_config(profile, plan), profile.dpi, len(res.pages) + res.blanks, made,
+                        staged.name)
+        if COVER_GROUP in made.changed:
+            save_state(project_dir, data)
+            add_files(fb, project_dir, [staged], "--update")
+            data = load_state(project_dir)
     cfg = data["config"]["book"]
     free = iter(f"{GEN_GROUP}/{b}" for b in blanks)
-    pages = data["layout"][:1] if (cfg.get("cover") or {}).get("active") else []
+    has_cover = bool((cfg.get("cover") or {}).get("active"))
+    pages = data["layout"][:1] if has_cover else []
     for p in res.pages:
         if p.kind == "photos":
-            pages.append({"page": 0, "photos": p.ids, "slots": [], "mode": "manual"})
+            hand = book.placed.intersection(p.ids)
+            pages.append({"page": 0, "photos": p.ids, "slots": _spaces_before(p.ids, spaces) if hand else [],
+                          "mode": "manual"})
         else:
             pages.append(_full_bleed_page(next(free) if p.kind == "blank" else p.ids[0], cfg))
     pages += [_full_bleed_page(b, cfg) for b in free]
@@ -575,11 +738,15 @@ def _finish(plan, work, profile, fb, project_dir, gen, cat, warnings, photos) ->
         page["page"] = i
     data["layout"] = pages
     _gen_group_sort_key(data)
-    uneven = refit_layout(data, FRAME_MM[plan.book.frame], full_page=book.own_page)
+    by_fid = {photos[p.id]["fid"]: p for p in plan.all_photos() if p.id in photos}
+    uneven, fits = refit_layout(data, FRAME_MM[plan.book.frame], full_page=book.own_page, placed=book.placed,
+                                fits=fits, wishes={f: p.size for f, p in by_fid.items() if p.size in SIZE_TARGET},
+                                rank={f: p.scores.final for f, p in by_fid.items()})
     if uneven:
         warnings.append(f"{uneven} page(s) would need more than {MAX_TRIM:.0%} of a photo trimmed to fill them: "
                         "they have a little extra space on two sides")
     save_state(project_dir, data)
+    _remember(project_dir, data)
     install_template(project_dir)  # books laid out with an older autobook get the current one
     from autobook.ai.focus import known_focus
 
@@ -587,7 +754,41 @@ def _finish(plan, work, profile, fb, project_dir, gen, cat, warnings, photos) ->
     out = fb.run(["build"], project_dir)
     # "N photo(s) but M slot(s)" is Fotobuch's normal state between `place` and `build`
     warnings += [ln.strip() for ln in out.splitlines() if "WARN" in ln and "slot(s)" not in ln]
-    return inner_page_count(load_state(project_dir)), project_dir / f"{PROJECT}.pdf", res.blanks
+    made.save()
+    built = read_state(project_dir)
+    by_group = {group: ch.id for ch, (group, _) in zip(plan.chapters, gen.dividers)}
+    split: dict[str, list] = {ch.id: [] for ch in plan.chapters}
+    pid_of = {v["fid"]: pid for pid, v in photos.items()}
+    for p in res.pages:
+        if p.kind == "photos":
+            split[by_group[p.chapter]].append([pid_of[i] for i in p.ids])
+    return Finished(inner_page_count(built), project_dir / f"{PROJECT}.pdf", res.blanks,
+                    {"fits": fits, "pages": split, "sigs": page_signatures(project_dir, built)})
+
+
+def _spaces_before(ids: list[str], spaces) -> list:
+    """The slots of the page these photos were on before one was swapped: the page with as many photos
+    that has the most of them at the same place (or the same photos in another order)."""
+    best, most = [], 0
+    for was, slots in spaces:
+        if len(was) == len(ids) and len(slots) == len(ids):
+            same = len(ids) if set(was) == set(ids) else sum(a == b for a, b in zip(was, ids))
+            if same > most:
+                best, most = slots, same
+    return [dict(s) for s in best]
+
+
+def _add_generated(fb, project_dir, data, gen: Generated, work: Work, made: Made, names: list[str] | None = None):
+    """Give Fotobuch the generated images that are new or changed. Saves and reloads the project when needed."""
+    known = {str(f["id"]) for g in data["photos"] for f in g["files"]}
+    changed = _stage_generated(gen, work, made)
+    missing = [work.staging / GEN_GROUP / n for n in (names or gen.files) if f"{GEN_GROUP}/{n}" not in known]
+    todo = list(dict.fromkeys(changed + missing))
+    if not todo:
+        return data
+    save_state(project_dir, data)
+    add_files(fb, project_dir, todo, "--update")
+    return load_state(project_dir)
 
 
 def _check_generated(data, gen: Generated) -> None:
@@ -606,20 +807,21 @@ def _gen_group_sort_key(data) -> None:
     data["photos"].sort(key=lambda g: str(g["sort_key"]))
 
 
-def _fresh(plan, work, profile, fb, project_dir, progress, guides: bool) -> ExportResult:
+def _fresh(plan, work, profile, fb, project_dir, progress, guides: bool, laid_out: str = "ignore") -> ExportResult:
     work.project_parent.mkdir(parents=True, exist_ok=True)
     if work.staging.exists():
         shutil.rmtree(work.staging)
     cat = Catalog(work.catalog)
     warnings: list[str] = []
+    made = Made(work)
     try:
         progress("stage", 0, 1)
         photos, groups = _stage(plan, work)
         cover_cfg = cover_config(profile, plan)
-        cover = stage_cover(plan, work, cat, cover_photo_px(cover_cfg, profile.dpi)) if profile.cover_enabled else {}
+        about = int(profile.print.get("page_count_min", 0) or 0)  # _finish makes it fit the real page count
+        cover = stage_cover(plan, work, cat, cover_cfg, profile.dpi, about, made) if profile.cover_enabled else {}
         progress("render", 0, 1)
-        gen = render_generated(plan, work, profile, cat, groups)
-        c = profile.cover
+        gen = render_generated(plan, work, profile, cat, groups, made)
         args = ["project", "new", PROJECT, "--width", profile.page_width_mm, "--height", profile.page_height_mm,
                 "--bleed", profile.bleed_mm, "--margin-mm", profile.margin_mm,
                 "--parent-dir", work.project_parent, "--quiet"]
@@ -636,7 +838,7 @@ def _fresh(plan, work, profile, fb, project_dir, progress, guides: bool) -> Expo
         settings: dict[str, object] = {"book.gap_mm": profile.gap_mm, "book.dpi": profile.dpi,
                                        "preview.show_slot_info": False, **_guide_settings(guides)}
         if use_cover:
-            settings["book.cover.mode"] = c.get("mode", "front-full")
+            settings["book.cover.mode"] = cover_cfg["mode"]
         settings.update(solver_settings(plan, profile))
         for k, v in settings.items():
             fb.run(["config", "set", k, str(v).lower() if isinstance(v, bool) else str(v)], project_dir)
@@ -653,25 +855,22 @@ def _fresh(plan, work, profile, fb, project_dir, progress, guides: bool) -> Expo
         save_state(project_dir, data)
         progress("fotobuch", 1, 4)
         fb.run(["build"], project_dir)  # first build: solver lays out all chapters
-        _stage_generated(gen, work)
-        fb.run(["add", work.staging / GEN_GROUP], project_dir)
-        data = load_state(project_dir)
-        _gen_group_sort_key(data)
-        save_state(project_dir, data)
+        data = _add_generated(fb, project_dir, load_state(project_dir), gen, work, made)
         progress("fotobuch", 2, 4)
-        pages, pdf, blank = _finish(plan, work, profile, fb, project_dir, gen, cat, warnings, photos)
+        done = _finish(plan, work, profile, fb, project_dir, data, gen, cat, made, warnings, photos,
+                       laid_out=laid_out)
         progress("fotobuch", 4, 4)
         manifest = {"project_dir": str(project_dir), "profile": profile.name, "fotobuch": fb.version(),
                     "chapters": [{"id": ch.id, "group": groups[ch.id]} for ch in plan.chapters],
-                    "photos": photos, "cover": cover, "project_sha": project_sha(project_dir)}
+                    "photos": photos, "cover": cover, "project_sha": project_sha(project_dir), **done.manifest}
         work.manifest.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
-        return ExportResult(project_dir, pdf, pages, warnings, "fresh", blank)
+        return ExportResult(project_dir, done.pdf, done.pages, warnings, "fresh", done.blank)
     finally:
         cat.close()
 
 
 def _update(plan, work, profile, fb, project_dir, progress, guides: bool | None = None) -> ExportResult:
-    """Apply plan changes to an existing project, keeping manual edits made in Fotobuch."""
+    """Apply plan changes to an existing project. Pages whose photos did not change stay as they are."""
     if not work.manifest.exists():
         raise ExportConflict("project exists but export_manifest.json is missing; use --fresh")
     old = json.loads(work.manifest.read_text(encoding="utf-8"))
@@ -689,45 +888,52 @@ def _update(plan, work, profile, fb, project_dir, progress, guides: bool | None 
     if untouched and changes > max(BIG_CHANGE_MIN, BIG_CHANGE_SHARE * len(new_ids)):
         # nothing to keep and a lot to change: a new layout is faster and better balanced
         if guides is None:
-            guides = bool(load_state(project_dir)["config"].get("preview", {}).get("show_borders", False))
+            guides = bool(read_state(project_dir)["config"].get("preview", {}).get("show_borders", False))
         remove_project(project_dir)
-        r = _fresh(plan, work, profile, fb, project_dir, progress, guides)
+        r = _fresh(plan, work, profile, fb, project_dir, progress, guides, laid_out="exactly")
         r.warnings.insert(0, f"{changes} photos changed and the layout had no manual edits: laid out from scratch")
         return r
     groups = {c["id"]: c["group"] for c in old["chapters"]}
+    old_photos: dict[str, dict] = old["photos"]
     data = load_state(project_dir)
-    to_auto(data)  # our evenly filled pages are Manual pages; Fotobuch may only place photos on Auto ones
+    plan_of = {v["fid"]: pid for pid, v in old_photos.items()}
+    spaces = [([str(x) for x in page["photos"]], page.get("slots") or []) for page in data["layout"]]
+    seen = frozenset(frozenset(plan_of[str(x)] for x in page["photos"]) for page in data["layout"]
+                     if page["photos"] and all(str(x) in plan_of for x in page["photos"]))
     cover_cfg = cover_config(profile, plan)
     book_cfg = data["config"]["book"]
     book_cfg.update(gap_mm=profile.gap_mm, dpi=profile.dpi)  # the same pages may come from another printer's profile
+    book_cfg["title"] = str(plan.book.title)
     if (book_cfg.get("cover") or {}).get("active"):
         book_cfg["cover"].update(cover_cfg)  # `build` lays the cover out again when its size changed
-    save_state(project_dir, data)
+    if guides is not None:
+        for k, v in _guide_settings(guides).items():
+            section, key = k.split(".")
+            data["config"].setdefault(section, {})[key] = v
     old["profile"] = profile.name
     cat = Catalog(work.catalog)
     warnings: list[str] = []
-    if old.get("cover"):  # same file name, new content: Fotobuch re-reads it and keeps the cover layout
-        staged = work.staging / old["cover"]["fid"]
-        before = staged.read_bytes() if staged.exists() else None
-        stage_cover(plan, work, cat, cover_photo_px(cover_cfg, profile.dpi), staged.name)
-        if staged.read_bytes() != before:
-            fb.run(["add", "--update", work.staging / COVER_GROUP], project_dir)
-        if cover_changed:
-            old["cover"]["plan_id"] = plan.book.cover_photo
-            warnings.append("cover photo replaced")
+    made = Made(work)
     try:
-        old_photos: dict[str, dict] = old["photos"]
+        renewed: list[Path] = []  # same file name, new content: Fotobuch re-reads it and keeps the layout
+        if old.get("cover"):
+            staged = work.staging / old["cover"]["fid"]
+            stage_cover(plan, work, cat, cover_cfg, profile.dpi, inner_page_count(data), made, staged.name)
+            if COVER_GROUP in made.changed:
+                renewed.append(staged)
+            if cover_changed:
+                old["cover"]["plan_id"] = plan.book.cover_photo
+                warnings.append("cover photo replaced")
         # a photo moved to another chapter leaves its old chapter's group and comes back in the new one
         chapter_of = {p.id: ch.id for ch in plan.chapters for p in ch.photos}
         stays = {k for k, v in old_photos.items() if k in new_ids and v.get("chapter") == chapter_of.get(k)}
-        removed = [v for k, v in old_photos.items() if k not in stays]
-        for rx in any_regex([source_regex(v["group"], v["file"]) for v in removed]):
-            fb.run(["remove", rx], project_dir)
+        removed = {v["fid"] for k, v in old_photos.items() if k not in stays}
+        _take_out(data, removed)
         photos = {k: v for k, v in old_photos.items() if k in stays}
-        added: list[tuple[PlanPhoto, str]] = []
+        added: list[Path] = []
         for ch in plan.chapters:
             g = groups[ch.id]
-            used = {p.name.lower() for p in (work.staging / g).iterdir()} if (work.staging / g).exists() else set()
+            used = {v["file"].lower() for v in photos.values() if v["group"] == g}
             for p in ch.photos:
                 if p.layout == "spread":
                     continue
@@ -738,58 +944,48 @@ def _update(plan, work, profile, fb, project_dir, progress, guides: bool | None 
                 link_or_copy(Path(p.path), work.staging / g / name)
                 photos[p.id] = {"fid": f"{g}/{name}", "group": g, "file": name, "chapter": ch.id,
                                 "weight": p.weight}
-                added.append((p, g))
-        for g in sorted({g for _, g in added}):
-            fb.run(["add", work.staging / g], project_dir)
-        data = load_state(project_dir)
+                added.append(work.staging / g / name)
+        gen = render_generated(plan, work, profile, cat, groups, made)
+        if added or renewed:
+            save_state(project_dir, data)
+            add_files(fb, project_dir, added, "--allow-duplicates")
+            add_files(fb, project_dir, renewed, "--update")
+            data = load_state(project_dir)
+        data = _add_generated(fb, project_dir, data, gen, work, made)
         # chapters moved by hand: the groups follow the plan's order (the pages are laid out in it anyway)
         apply_order_and_weights(data, _sort_keys(plan, groups), {v["fid"]: v["weight"] for v in photos.values()})
-        _gen_group_sort_key(data)
-        save_state(project_dir, data)
-        # place each new photo onto the nearest page of its own chapter (placing into a page
-        # keeps the page numbers, so one call per target page is enough)
-        data = load_state(project_dir)
-        by_target: dict[int | None, list[str]] = {}
-        for p, g in added:
-            by_target.setdefault(_nearest_page(data, g, p.ts), []).append(source_regex(g, photos[p.id]["file"]))
-        for target, rxs in by_target.items():
-            into = [] if target is None else ["--into", target]
-            for rx in any_regex(rxs):
-                fb.run(["place", "--filter", rx, *into], project_dir)
-        if guides is not None:
-            for k, v in _guide_settings(guides).items():
-                fb.run(["config", "set", k, str(v).lower()], project_dir)
-        gen = render_generated(plan, work, profile, cat, groups)
-        _stage_generated(gen, work)
-        fb.run(["add", "--update", work.staging / GEN_GROUP], project_dir)
-        pages, pdf, blank = _finish(plan, work, profile, fb, project_dir, gen, cat, warnings, photos)
+        done = _finish(plan, work, profile, fb, project_dir, data, gen, cat, made, warnings, photos, seen=seen,
+                       fits=old.get("fits"), spaces=spaces)
+        old.update(done.manifest)
         old["photos"] = photos
         old["chapters"] = [{"id": ch.id, "group": groups[ch.id]} for ch in plan.chapters]
         old["project_sha"] = project_sha(project_dir)
         work.manifest.write_text(json.dumps(old, indent=2, ensure_ascii=False), encoding="utf-8")
         warnings.insert(0, f"update: {len(added)} added, {len(removed)} removed")
-        return ExportResult(project_dir, pdf, pages, warnings, "update", blank)
+        return ExportResult(project_dir, done.pdf, done.pages, warnings, "update", done.blank)
     finally:
         cat.close()
 
 
-def _nearest_page(data, group: str, ts: str) -> int | None:
-    stamps = {f["id"]: str(f["timestamp"]) for g in data["photos"] for f in g["files"]}
-    best, best_d = None, None
+def _take_out(data, fids: set[str]) -> None:
+    """Take photos out of the project: their entries and their places on the pages."""
+    if not fids:
+        return
+    for g in data["photos"]:
+        g["files"][:] = [f for f in g["files"] if str(f["id"]) not in fids]
+    data["photos"][:] = [g for g in data["photos"] if g["files"]]
+    for page in data["layout"]:
+        keep = [k for k, x in enumerate(page["photos"]) if str(x) not in fids]
+        if len(keep) < len(page["photos"]):
+            slots = page.get("slots") or []
+            page["photos"] = [page["photos"][k] for k in keep]
+            page["slots"] = [slots[k] for k in keep if k < len(slots)]
+    data["layout"][:] = [p for p in data["layout"] if p["photos"]]
     for i, page in enumerate(data["layout"]):
-        ids = [str(x) for x in page["photos"]]
-        if page.get("mode") == "manual" or not any(x.startswith(group + "/") for x in ids):
-            continue
-        for x in ids:
-            d = abs(_secs(stamps.get(x, ts)) - _secs(ts))
-            if best_d is None or d < best_d:
-                best, best_d = i, d
-    return best
+        page["page"] = i
 
 
 def _secs(ts: str) -> float:
-    from datetime import datetime
-
     return datetime.fromisoformat(ts.replace("Z", "+00:00")[:19]).timestamp()
 
 

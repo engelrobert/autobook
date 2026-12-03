@@ -31,12 +31,14 @@ class PlanPhoto(BaseModel):
     width: int = 0
     height: int = 0
     weight: float = 1.0  # Fotobuch area_weight
+    size: Literal["small", "normal", "big"] | None = None  # chosen by hand (None: the weight from the selection)
     strong: bool = False
     scores: Scores = Scores()
     reason: str = ""
     dup_group: str | None = None
     by_user: bool = False  # put in by hand: the photo-count slider never takes it out
     layout: Literal["normal", "page", "spread"] = "normal"  # page: a page to itself; spread: across two pages
+    placed: bool = False  # put at its place on the page by hand: the photos of that page keep their order
 
 
 class Divider(BaseModel):
@@ -63,6 +65,9 @@ class Chapter(BaseModel):
     alternatives: list[str] = []  # next-best photo ids for the review tray
     excluded: list[str] = []  # taken out by hand: the photo-count slider never puts them back
     pages: list[list[str]] | None = None  # your own page split (photo ids per page) once you moved a photo
+    # the pages as last laid out: kept as they are by the next layout, and part of what Undo brings back
+    # (an empty list: distribute this chapter's photos anew)
+    laid_out: list[list[str]] | None = None
 
 
 class Rejected(BaseModel):
@@ -105,6 +110,9 @@ class BookMeta(BaseModel):
     # where a trimmed photo is cut: photo id -> (x, y), 0 keeps the left/top edge, 1 the right/bottom one
     crops: dict[str, tuple[float, float]] = {}
     auto_fit: bool = True  # a book too short for the printer gets more photos instead of blank pages
+    cover_color: str = "white"  # back cover and spine (and the strip beside the front photo): a swatch key
+    cover_wrap: bool = False  # the cover photo runs across back, spine and front
+    cover_spine: Literal["photo", "colour"] = "photo"  # with cover_wrap: the photo runs on, or a strip in cover_color
     cover_size: CoverSize | None = None  # from the printer's cover calculator (profiles with typed cover sizes)
 
     @field_validator("crops")
@@ -115,7 +123,7 @@ class BookMeta(BaseModel):
             raise ValueError(f"crop positions must be between 0 and 1: {bad}")
         return v
 
-    @field_validator("background")
+    @field_validator("background", "cover_color")
     @classmethod
     def _known_background(cls, v):
         from autobook.export.style import SWATCHES

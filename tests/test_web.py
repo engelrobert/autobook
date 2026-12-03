@@ -457,3 +457,148 @@ def test_the_same_folder_again_opens_its_book(tmp_path, trip):
     assert second.status_code == 200 and second.json()["book"] == "Portugal quer"
     _wait(c, second)
     assert {b["name"] for b in c.get("/api/books", headers=H).json()["books"]} == {"Portugal", "Portugal quer"}
+
+
+def _planned(tmp_path, work_copy, photos=24):
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    register_book(lib, work_copy.root)
+    c = _app(lib)
+    name = work_copy.root.name
+    c.post(f"/api/books/{name}/settings", json={"answers": {}, "settings": {"ai": False, "photos": photos}}, headers=H)
+    _wait(c, c.post(f"/api/books/{name}/select", headers=H))
+    return lib, c, name
+
+
+def test_undo_reaches_back_over_a_restart(tmp_path, work_copy):
+    lib, c, name = _planned(tmp_path, work_copy)
+    plan = lambda: c.get(f"/api/books/{name}/state", headers=H).json()["plan"]  # noqa: E731
+    steps = lambda: c.get(f"/api/books/{name}/history", headers=H).json()["steps"]  # noqa: E731
+
+    def save(p, **q):
+        assert c.post(f"/api/books/{name}/plan", params=q, json=p, headers=H).status_code == 200
+
+    assert steps() == []
+    first = plan()
+    a = json.loads(json.dumps(first))
+    a["book"]["title"] = "Erster Titel"
+    save(a, label="Titel geändert")
+    b = json.loads(json.dumps(a))
+    gone = b["chapters"][0]["photos"].pop(0)
+    save(b, label="Foto aus dem Buch genommen")
+    save(b, label="nichts")  # the same plan again is no step
+    assert [s["label"] for s in steps()] == ["Foto aus dem Buch genommen", "Titel geändert"]
+
+    c = _app(lib)  # autobook is started again
+    last = steps()[0]
+    back = c.get(f"/api/books/{name}/history/{last['id']}", headers=H).json()
+    assert back["chapters"][0]["photos"][0]["id"] == gone["id"] and back["book"]["title"] == "Erster Titel"
+    save(back, undo=1)
+    assert [s["label"] for s in steps()] == ["Titel geändert"] and plan()["book"]["title"] == "Erster Titel"
+    back = c.get(f"/api/books/{name}/history/{steps()[0]['id']}", headers=H).json()
+    save(back, undo=1)
+    assert steps() == [] and plan()["book"]["title"] == first["book"]["title"]
+    save(a, label="Titel geändert")  # Redo is a normal change
+    assert [s["label"] for s in steps()] == ["Titel geändert"]
+    # several quick changes saved as one, then one of them undone: the version before both stays reachable
+    two = json.loads(json.dumps(a))
+    two["book"]["subtitle"] = "x"
+    two["book"]["frame"] = "wide"
+    save(two, label="Neuer Rand")
+    one = json.loads(json.dumps(two))
+    one["book"]["frame"] = "narrow"
+    save(one, undo=1)
+    assert [s["label"] for s in steps()] == ["Neuer Rand", "Titel geändert"]
+
+    for bad in ("nope", "..%2F..%2Fbrief", "20260101-000000-000000"):
+        assert c.get(f"/api/books/{name}/history/{bad}", headers=H).status_code == 404
+    assert c.get(f"/api/books/{name}/history").status_code in (401, 403)
+    _wait(c, c.post(f"/api/books/{name}/select", headers=H))  # a new selection: Undo starts anew
+    assert steps() == [] and list(work_copy.plan_history.glob("plan-*.json"))
+
+
+def test_the_undo_list_stays_short_and_the_first_selection_is_kept(tmp_path, work_copy, monkeypatch):
+    from autobook.plan import history
+
+    monkeypatch.setattr(history, "STEPS", 5)
+    monkeypatch.setattr(history, "FILES", 8)
+    lib, c, name = _planned(tmp_path, work_copy)
+    plan = c.get(f"/api/books/{name}/state", headers=H).json()["plan"]
+    for i in range(14):
+        plan["book"]["title"] = f"Titel {i}"
+        assert c.post(f"/api/books/{name}/plan", params={"label": f"t{i}"}, json=plan, headers=H).status_code == 200
+    steps = c.get(f"/api/books/{name}/history", headers=H).json()["steps"]
+    assert [s["label"] for s in steps] == ["t13", "t12", "t11", "t10", "t9"]
+    files = sorted(work_copy.plan_history.glob("plan-*.json"))
+    assert len(files) <= 9
+    from autobook.plan.models import BookPlan
+
+    assert BookPlan.load(files[0]).book.title not in {f"Titel {i}" for i in range(14)}  # for the swap metric
+    assert all(c.get(f"/api/books/{name}/history/{s['id']}", headers=H).status_code == 200 for s in steps)
+
+
+@pytest.mark.skipif(fotobuch_bin() is None, reason="fotobuch binary not installed")
+def test_small_changes_in_the_page_view(tmp_path, work_copy):
+    lib, c, name = _planned(tmp_path, work_copy, photos=40)
+    state = lambda: c.get(f"/api/books/{name}/state", headers=H).json()  # noqa: E731
+    pages = lambda: c.get(f"/api/books/{name}/pages", headers=H).json()["pages"]  # noqa: E731
+
+    def change(plan, label="x", **q):
+        assert c.post(f"/api/books/{name}/plan", params={"label": label, **q}, json=plan, headers=H).status_code == 200
+        return _wait(c, c.post(f"/api/books/{name}/export", json={}, headers=H))
+
+    _wait(c, c.post(f"/api/books/{name}/export", json={"fresh": True}, headers=H))
+    start = pages()
+    plan = state()["plan"]
+    split = {ch["id"]: ch["laid_out"] for ch in plan["chapters"]}
+    assert all(sorted(i for pg in split[ch["id"]] for i in pg) == sorted(p["id"] for p in ch["photos"])
+               for ch in plan["chapters"])  # the pages as laid out come with the plan
+    assert start[0]["w_mm"] > start[1]["w_mm"] > 0
+
+    # two photos of different pages change places: those two pages change, nothing else
+    ch = max(plan["chapters"], key=lambda x: len(x["photos"]))
+    one, two = [pg for pg in ch["laid_out"] if len(pg) >= 2][:2]
+    a, b = one[0], two[-1]
+    new = json.loads(json.dumps(plan))
+    nch = next(x for x in new["chapters"] if x["id"] == ch["id"])
+    for p in nch["photos"]:
+        if p["id"] in (a, b):
+            p.update(placed=True, by_user=True)
+    nch["laid_out"] = [[b if i == a else a if i == b else i for i in pg] for pg in nch["laid_out"]]
+    assert change(new, "Zwei Fotos getauscht")["mode"] == "update"
+    after = pages()
+    moved = [i for i, (p, q) in enumerate(zip(start, after)) if p["image"] != q["image"]]
+    assert len(after) == len(start) and len(moved) == 2
+    assert after[moved[0]]["photos"] == [b, *one[1:]] and after[moved[1]]["photos"] == [*two[:-1], a]
+    for p in after:
+        assert c.get(p["image"], headers=H).status_code == 200
+    assert c.get(f"/api/books/{name}/page/..%2Fbrief.json", headers=H).status_code == 404
+    assert c.get(f"/api/books/{name}/page/sizes.json", headers=H).status_code == 404
+
+    # Undo: the very same pages, with the very same pictures
+    step = c.get(f"/api/books/{name}/history", headers=H).json()["steps"][0]
+    assert step["label"] == "Zwei Fotos getauscht"
+    change(c.get(f"/api/books/{name}/history/{step['id']}", headers=H).json(), undo=1)
+    assert [p["image"] for p in pages()] == [p["image"] for p in start]
+
+    # two photos of one page change places: they take each other's space
+    page = next(p for p in start if p["kind"] == "photos" and len(p["photos"]) >= 3)
+    x, y = page["photos"][0], page["photos"][-1]
+    new = json.loads(json.dumps(state()["plan"]))
+    for nch in new["chapters"]:
+        nch["laid_out"] = [[y if i == x else x if i == y else i for i in pg] for pg in nch["laid_out"]]
+        for p in nch["photos"]:
+            if p["id"] in (x, y):
+                p["placed"] = True
+    change(new)
+    k = start.index(page)
+    assert pages()[k]["photos"] == [y, *page["photos"][1:-1], x]
+    assert [p["image"] for i, p in enumerate(pages()) if i != k] == [p["image"] for i, p in enumerate(start) if i != k]
+
+    # sizes by hand and the cover's design are part of the plan, nonsense is refused
+    good = state()["plan"]
+    for bad in ({"cover_color": "pink"}, {"cover_spine": "wood"}):
+        assert c.post(f"/api/books/{name}/plan", json={**good, "book": {**good["book"], **bad}},
+                      headers=H).status_code == 422
+    good["chapters"][0]["photos"][0]["size"] = "huge"
+    assert c.post(f"/api/books/{name}/plan", json=good, headers=H).status_code == 422

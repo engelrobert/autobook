@@ -1,6 +1,7 @@
 """End-to-end against the real fotobuch binary (skipped when it is not installed)."""
 
 import json
+from pathlib import Path
 
 import pytest
 from PIL import Image
@@ -17,7 +18,6 @@ from autobook.export.fotobuch import (
     load_state,
     remove_project,
     save_state,
-    source_regex,
     staged_name,
 )
 from autobook.export.profile import available_profiles, load_profile
@@ -41,8 +41,6 @@ def test_staged_names_are_unique_and_sortable():
     p = PlanPhoto(id="p1", path="/x/IMG 0001.HEIC", ts="2026-07-01T10:12:03")
     a, b = staged_name(p, used), staged_name(p, used)
     assert a == "20260701-101203_img-0001.jpg" and b == "20260701-101203_img-0001_2.jpg"
-    import re
-    assert re.search(source_regex("01_x", a), "C:\\w\\staging\\01_x\\" + a)
 
 
 def _layout(groups_pages):
@@ -352,6 +350,123 @@ def test_pages_follow_the_book_rules_and_your_choices(work_copy):
     assert [fid(first)] in inner() and all(len(ids) <= most for ids in inner())
 
 
+def _layout_of(work):
+    """Per page: the photo ids (generated pages by name) and their slots."""
+    m = json.loads(work.manifest.read_text())
+    plan_of = {v["fid"]: k for k, v in m["photos"].items()}
+    return [([plan_of.get(str(x), str(x)) for x in p["photos"]], [dict(s) for s in p["slots"]])
+            for p in load_state(Path(m["project_dir"]))["layout"]]
+
+
+def _laid_out(plan, work):
+    """What the browser app does after each layout: the plan remembers the pages."""
+    pages = json.loads(work.manifest.read_text())["pages"]
+    for c in plan.chapters:
+        c.laid_out = pages[c.id]
+
+
+def _stale(work):
+    """Pages whose stored picture is not what the PDF shows now."""
+    import io
+
+    import pypdfium2 as pdfium
+
+    from autobook.web.previews import PREVIEWS, render_pages
+
+    pages, bad = render_pages(work), []
+    doc = pdfium.PdfDocument(str(Path(json.loads(work.manifest.read_text())["project_dir"]) / "book.pdf"))
+    try:
+        assert len(pages) == len(doc)
+        for i, p in enumerate(pages):
+            page, b = doc[i], io.BytesIO()
+            page.render(scale=900 * (2 if i == 0 else 1) / page.get_width()).to_pil().convert("RGB").save(
+                b, "JPEG", quality=86)
+            if b.getvalue() != (work.root / PREVIEWS / p["file"]).read_bytes():
+                bad.append(i)
+    finally:
+        doc.close()
+    return bad
+
+
+@requires_fotobuch
+@pytest.mark.fotobuch
+def test_a_small_change_leaves_all_other_pages_alone_and_undo_brings_everything_back(work_copy):
+    from autobook.web.previews import PREVIEWS, render_pages
+
+    plan = build_plan(work_copy, Brief(target_photos=45, language="de"), profile="a4-landscape")
+    second = plan.chapters[1]  # a full-page chapter photo: a generated image that can change on its own
+    second.divider.style, second.divider.photo = "hero", next(
+        a for a in second.alternatives if Catalog(work_copy.catalog).photo(a)["width"] < Catalog(
+            work_copy.catalog).photo(a)["height"])
+    export(plan, work_copy, fresh=True)
+    _laid_out(plan, work_copy)
+    start, untouched = _layout_of(work_copy), plan.model_copy(deep=True)
+    assert len({p["file"] for p in render_pages(work_copy)}) == len(start)
+    pictures = lambda: {f.name for f in (work_copy.root / PREVIEWS).iterdir()}  # noqa: E731
+
+    ch = max(plan.chapters, key=lambda c: len(c.photos))
+    page = max(ch.laid_out, key=len)
+    here = next(i for i, (ids, _) in enumerate(start) if ids == page)
+    changed = lambda: [i for i, (a, b) in enumerate(zip(start, _layout_of(work_copy))) if a != b]  # noqa: E731
+
+    def small(p):
+        q = p.find(page[0])[1]
+        q.size, q.weight = "small", 0.5
+
+    def swapped(p):
+        c, old = p.find(page[1])
+        row = Catalog(work_copy.catalog).photo(next(a for a in c.alternatives if p.find(a) is None))
+        c.photos[c.photos.index(old)] = PlanPhoto(id=row["id"], path=row["path"], ts=row["taken"], placed=True,
+                                                  width=row["width"], height=row["height"])
+        c.laid_out = [[row["id"] if i == page[1] else i for i in pg] for pg in c.laid_out]
+
+    def removed(p):
+        c, old = p.find(page[-1])
+        c.photos.remove(old)
+        c.laid_out = [[i for i in pg if i != page[-1]] for pg in c.laid_out]
+
+    def cut(p):
+        p.book.crops[page[0]] = (0.0, 1.0)
+
+    def coloured(p):
+        p.book.page_colors[page[0]] = "sage"
+
+    def titled(p):
+        p.chapters[0].title = "Ganz anders"
+
+    def opener_cut(p):
+        p.book.crops[p.chapters[1].divider.photo] = (1.0, 1.0)
+
+    for change, pages in ((small, [here]), (swapped, [here]), (removed, [here]), (cut, []), (coloured, []),
+                          (titled, []), (opener_cut, [])):
+        before = pictures()
+        new = untouched.model_copy(deep=True)
+        change(new)
+        assert export(new, work_copy).mode == "update"
+        assert len(_layout_of(work_copy)) == len(start) and set(changed()) <= set(pages), change.__name__
+        assert not pages or changed() == pages or change is small, change.__name__
+        assert _stale(work_copy) == []
+        drawn = pictures() - before
+        assert len(drawn) <= 1 and (drawn or change is small), (change.__name__, drawn)  # only the page concerned
+        if change is swapped:
+            assert len(_layout_of(work_copy)[here][0]) == len(page) and "placed" in new.model_dump_json()
+        export(untouched, work_copy)  # Undo
+        assert _layout_of(work_copy) == start and _stale(work_copy) == [], change.__name__
+
+    # a whole page goes: made up for inside its chapter, the other chapters stay; Undo brings it back
+    lone = min(ch.laid_out, key=len)
+    new = untouched.model_copy(deep=True)
+    c = next(c for c in new.chapters if c.id == ch.id)
+    c.photos = [p for p in c.photos if p.id not in lone]
+    c.laid_out = [pg for pg in c.laid_out if pg != lone]
+    export(new, work_copy)
+    after = json.loads(work_copy.manifest.read_text())["pages"]
+    assert all(after[o.id] == o.laid_out for o in untouched.chapters if o.id != ch.id)
+    assert _stale(work_copy) == []
+    export(untouched, work_copy)
+    assert _layout_of(work_copy) == start
+
+
 def test_chapter_photo_cut_follows_the_focus(tmp_path):
     from PIL import Image
 
@@ -486,3 +601,92 @@ def test_a_book_for_epubli(work_copy):
     plan.book.profile = "epubli-quadrat"
     r = export(plan, work_copy)
     assert r.mode == "fresh" and r.warnings[0].startswith("new format (epubli-a4-quer -> epubli-quadrat)")
+
+
+def _cover_image(pdf, scale=1.0):
+    import pypdfium2 as pdfium
+
+    doc = pdfium.PdfDocument(str(pdf))
+    try:
+        return doc[0].render(scale=scale).to_pil().convert("RGB")
+    finally:
+        doc.close()
+
+
+@requires_fotobuch
+@pytest.mark.fotobuch
+def test_the_cover_takes_a_colour_or_the_photo_all_round(work_copy):
+    from autobook.export.fotobuch import cover_spine
+    from autobook.export.style import SWATCHES, rgb
+
+    plan = build_plan(work_copy, Brief(target_photos=30, language="de"), profile="square-21")
+    cat = Catalog(work_copy.catalog)
+    plan.book.cover_photo = next(p.id for p in plan.all_photos() if cat.photo(p.id)["width"] > cat.photo(p.id)["height"])
+    cat.close()
+    r = export(plan, work_copy, fresh=True)
+    near = lambda a, b: max(abs(x - y) for x, y in zip(a, b)) < 12  # noqa: E731
+    white = _cover_image(r.pdf)
+    w, h = white.size
+    assert near(white.getpixel((4, 4)), (255, 255, 255))  # as before: a white back
+    inner = _layout_of(work_copy)[1:]
+
+    plan.book.cover_color = "anthracite"
+    r = export(plan, work_copy)
+    assert r.mode == "update" and _layout_of(work_copy)[1:] == inner and _stale(work_copy) == []
+    im = _cover_image(r.pdf)
+    for at in ((1, 1), (1, h - 2), (w // 4, h // 2), (round(w * 0.505), h // 2)):  # the bleed, the back, beside the spine
+        assert near(im.getpixel(at), rgb(SWATCHES["anthracite"])), at
+
+    plan.book.cover_wrap = True
+    r = export(plan, work_copy)
+    assert r.mode == "update" and _layout_of(work_copy)[1:] == inner and _stale(work_copy) == []
+    data = load_state(r.project_dir)
+    cfg, slot = data["config"]["book"]["cover"], dict(data["layout"][0]["slots"][0])
+    assert cfg["mode"] == "spread-full" and slot["x_mm"] == 0
+    total = cover_spine(cfg, r.pages)[2]
+    assert abs(slot["width_mm"] - total) < 0.2  # the spine is as wide as the book is thick
+    m = json.loads(work_copy.manifest.read_text())
+    with Image.open(work_copy.staging / m["cover"]["fid"]) as staged:
+        shape = (total + 2 * cfg["bleed_mm"]) / (cfg["height_mm"] + 2 * cfg["bleed_mm"])
+        assert abs(staged.width / staged.height - shape) < 0.01
+    im = _cover_image(r.pdf)
+    back = [im.getpixel((x, h // 2)) for x in range(4, w // 2 - 20, 7)]
+    assert len(set(back)) > 5 and not any(near(p, rgb(SWATCHES["anthracite"])) for p in back[:3])  # a photo now
+    spine = round(w * (cfg["front_back_width_mm"] / 2 + cfg["bleed_mm"] + 1) / (total + 2 * cfg["bleed_mm"]))
+    assert not near(im.getpixel((spine, 20)), rgb(SWATCHES["anthracite"]))
+
+    plan.book.cover_spine = "colour"
+    r = export(plan, work_copy)
+    im = _cover_image(r.pdf)
+    assert near(im.getpixel((spine, 20)), rgb(SWATCHES["anthracite"]))  # the strip
+    assert not near(im.getpixel((spine + 30, h // 2)), rgb(SWATCHES["anthracite"]))
+    rep = release(work_copy)
+    assert next(c for c in rep.checks if c.id == "transparency").ok and rep.ok, rep.render()
+
+    # back to the front only: exactly the cover from the start
+    plan.book.cover_wrap, plan.book.cover_spine, plan.book.cover_color = False, "photo", "white"
+    r = export(plan, work_copy)
+    assert _cover_image(r.pdf).tobytes() == white.tobytes()
+
+
+def test_a_photo_all_round_the_cover_is_darker_under_the_texts_and_keeps_faces_on_the_front(tmp_path):
+    from autobook.render.pages import WRAP_FOOT, WRAP_SPINE, wrap_cover
+
+    src = tmp_path / "grey.jpg"
+    Image.new("RGB", (900, 450), (200, 200, 200)).save(src, quality=100)
+    out = wrap_cover(src, tmp_path / "cover.jpg", (900, 450), (0.48, 0.52), 450.0)
+    with Image.open(out) as im:
+        grey = lambda x, y: im.getpixel((x, y))[0]  # noqa: E731
+        assert abs(grey(200, 300) - 200) < 3  # untouched in the middle of the back
+        assert grey(200, 0) < 100 and abs(grey(200, 449) - 200 * (1 - WRAP_FOOT[1])) < 4  # top and bottom
+        assert abs(grey(450, 300) - 200 * (1 - WRAP_SPINE[0])) < 4  # the spine
+        assert grey(450, 300) < grey(437 - 8, 300) < 200  # softly fading beside it
+    with Image.open(wrap_cover(src, tmp_path / "strip.jpg", (900, 450), None, 450.0)) as im:
+        assert abs(im.getpixel((450, 300))[0] - 200) < 3  # a spine with its own strip is not darkened
+    wide = tmp_path / "wide.jpg"
+    im = Image.new("RGB", (3000, 450), (240, 240, 240))
+    im.paste((220, 20, 20), (1480, 100, 1520, 350))  # a face in the middle of a very wide photo
+    im.save(wide, quality=95)
+    with Image.open(wrap_cover(wide, tmp_path / "face.jpg", (900, 450), None, 450.0, None, (0.5, 0.5))) as im:
+        red = [x for x in range(900) if im.getpixel((x, 200))[0] > 150 and im.getpixel((x, 200))[1] < 90]
+        assert red and 600 < sum(red) / len(red) < 750  # in the middle of the front, the right half

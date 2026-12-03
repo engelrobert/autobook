@@ -6,6 +6,7 @@ import { chapterStep, countSlider } from "../count.js";
 import { el, icon, popup, show } from "../dom.js";
 import { dateRange, shortDay, t, weekday } from "../i18n.js";
 import { onLeave } from "../main.js";
+import { historyButtons } from "../history.js";
 import * as P from "../plan.js";
 import { titlesDialog } from "../titles.js";
 import { aspect, favBadge, img } from "../photos.js";
@@ -101,7 +102,7 @@ function draw(B) {
           t("titles.button")),
         el("span", { class: "muted" }, t("sel.stats", { n: total, c: t("sel.chapterCount", { n: plan.chapters.length }), p: pages })),
         byDateButton(B, "narrow-only")),
-      el("div", { class: "row" }, statusEl,
+      el("div", { class: "row" }, historyButtons(), statusEl,
         el("a", { class: "btn primary big", href: bookUrl(B.name, "book") }, t("sel.next"), icon("next", 22)))),
     countSlider(B, { onPreview: r => preview(B, r) }),
     plan.warnings && plan.warnings.length ? el("details", { class: "card note" },
@@ -124,7 +125,7 @@ function coverCard(B) {
       el("div", { class: "cover-cands" }, cands.map(id => el("button", {
         class: "cand" + (id === b.cover_photo ? " on" : ""), "aria-pressed": String(id === b.cover_photo),
         "aria-label": t("act.cover"),
-        onclick: () => { if (id !== b.cover_photo) P.change(t("done.cover"), p => { p.book.cover_photo = id; }); },
+        onclick: () => { if (id !== b.cover_photo) P.change(t("done.cover"), p => { P.setCover(p, B, id); }); },
       }, img(B, id, { sizes: "140px" }))))));
 }
 
@@ -278,14 +279,17 @@ function actBtn(name, label, onclick, cls = "") {
 
 function tile(B, c, p, open) {
   const fav = B.photos[p.id]?.fav || 0;
-  const big = p.weight > 1;
-  const bigger = () => P.change(big ? t("done.smaller") : t("done.bigger"), pl => P.toggleBig(pl, p.id));
+  const size = P.sizeOf(p), big = size === "big";
+  const resize = to => P.change(t(`done.size.${to}`), pl => P.setSize(pl, p.id, to));
+  const bigger = () => resize(big ? "normal" : "big");
   const remove = () => P.change(t("done.removed"), pl => P.removePhoto(pl, p.id));
   const others = () => openLightbox(B, { ids: c.photos.map(x => x.id), index: c.photos.indexOf(p), mode: "book", chapter: c.id });
   const more = el("button", { class: "tile-more", "aria-label": t("act.menu"), onclick: e => {
     e.stopPropagation();
     popup(more, [
-      { icon: big ? "smaller" : "bigger", label: big ? t("act.smaller") : t("act.bigger"), onclick: bigger },
+      size !== "big" && { icon: "bigger", label: t("act.bigger"), onclick: () => resize("big") },
+      size !== "normal" && { icon: "check", label: t("act.normal"), onclick: () => resize("normal") },
+      size !== "small" && { icon: "smaller", label: t("act.smaller"), onclick: () => resize("small") },
       { icon: "swap", label: t("act.swap"), onclick: others },
       { icon: "close", label: t("act.remove"), onclick: remove, danger: true },
     ]);
@@ -293,12 +297,14 @@ function tile(B, c, p, open) {
   return el("figure", { class: "tile", id: `ph-${p.id}`, style: `--ar:${aspect(B, p.id, p)}` },
     el("button", { class: "tile-img", "aria-label": t("act.open"), onclick: () => open(p.id) }, img(B, p.id)),
     favBadge(fav, "bl"),
-    big ? el("span", { class: "badge dark tl" }, t("sel.bigBadge"))
+    p.layout !== "page" && p.layout !== "spread" && size !== "normal" ? el("span", { class: "badge dark tl" }, t(big ? "sel.bigBadge" : "sel.smallBadge"))
       : p.layout === "page" ? el("span", { class: "badge dark tl" }, t("sel.pageBadge"))
         : p.layout === "spread" ? el("span", { class: "badge dark tl" }, t("sel.spreadBadge")) : null,
     pageOf[p.id] != null ? el("span", { class: "badge dark br" }, t("sel.page", { n: pageOf[p.id] })) : null,
     el("div", { class: "acts" },
-      actBtn(big ? "smaller" : "bigger", big ? t("act.smaller") : t("act.bigger"), bigger),
+      actBtn("bigger", big ? t("act.normal") : t("act.bigger"), bigger, big ? "on" : ""),
+      actBtn("smaller", size === "small" ? t("act.normal") : t("act.smaller"), () => resize(size === "small" ? "normal" : "small"),
+        size === "small" ? "on" : ""),
       actBtn("swap", t("act.swap"), others),
       actBtn("close", t("act.remove"), remove, "danger")),
     more);
