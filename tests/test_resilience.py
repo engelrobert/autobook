@@ -5,6 +5,7 @@ import json
 import logging
 import shutil
 import threading
+from pathlib import Path
 
 import pytest
 from PIL import Image
@@ -158,7 +159,7 @@ def test_one_odd_photo_does_not_stop_the_scan(trip, tmp_path, monkeypatch):
     work = Work(tmp_path / "w")
     assert run_scan([folder], work)["photos"] == len(good)
     cat = Catalog(work.catalog)
-    why = {p.rsplit("/", 1)[-1]: w for p, w in cat.kv_get("scan_errors")}
+    why = {Path(p).name: w for p, w in cat.kv_get("scan_errors")}
     cat.close()
     assert "300 megapixels" in why["huge.png"] and "KeyError" in why["strange.jpg"]
 
