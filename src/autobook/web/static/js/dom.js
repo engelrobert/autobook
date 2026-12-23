@@ -80,8 +80,8 @@ let toastTimer = null;
 export function toast(text, { action = null, onAction = null, ms = 0 } = {}) {
   const box = document.getElementById("toast");
   clearTimeout(toastTimer);
-  box.replaceChildren(el("span", {}, text),
-    action ? el("button", { class: "toast-action", onclick: () => { hideToast(); onAction(); } }, action) : null);
+  box.replaceChildren(el("span", {}, text));
+  if (action) box.append(el("button", { class: "toast-action", onclick: () => { hideToast(); onAction(); } }, action));
   box.hidden = false;
   toastTimer = setTimeout(hideToast, ms || (action ? 8000 : 3500));
 }

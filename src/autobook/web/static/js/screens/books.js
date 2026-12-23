@@ -15,6 +15,8 @@ function status(b) {
     case "printed": return { ready: true, text: t("books.state.printed"), href: bookUrl(b.name, "print") };
     case "exported": return { text: t("books.state.exported"), href: bookUrl(b.name, "book") };
     case "planned": return { text: t("books.state.planned"), href: bookUrl(b.name, "selection") };
+    case "damaged": return { damaged: true, text: t("books.state.damaged"), href: bookUrl(b.name, "selection") };
+    case "new": return { text: t("books.state.new"), href: bookUrl(b.name, "wishes") };
     default: return { text: t("books.state.scanned"), href: bookUrl(b.name, "wishes") };
   }
 }
@@ -36,14 +38,15 @@ export function bookCover(b, { title = true, size = 640 } = {}) {
 
 function card(b) {
   const s = status(b);
-  const photos = b.in_book ? t("books.inBook", { n: b.in_book }) : t("books.photos", { n: b.photos || 0, nf: num(b.photos || 0) });
+  const photos = b.in_book ? t("books.inBook", { n: b.in_book })
+    : b.photos ? t("books.photos", { n: b.photos, nf: num(b.photos) }) : "";  // not known: nothing is said
   return el("a", { class: "book-card", href: s.href },
     el("div", { class: "cover-stage" }, bookCover(b)),
     el("div", { class: "book-meta" },
       el("span", { class: "book-title" }, b.title || b.name),
       el("span", { class: "muted small" }, [dateRange(b.date_from, b.date_to), photos].filter(Boolean).join(" · ")),
-      el("span", { class: "pill" + (s.ready ? " ok" : " accent") },
-        s.ready ? icon("check", 16, { width: 2.6 }) : el("span", { class: "dot" + (s.working ? " pulse" : "") }), s.text)));
+      el("span", { class: "pill" + (s.ready ? " ok" : s.damaged ? " gold" : " accent") },
+        s.ready ? icon("check", 16, { width: 2.6 }) : s.damaged ? icon("warn", 16) : el("span", { class: "dot" + (s.working ? " pulse" : "") }), s.text)));
 }
 
 // Filters for the shelf, kept in this browser: search, state, year, order

@@ -19,6 +19,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -40,6 +41,7 @@ from autobook.export.paginate import Book, ChapterPages, paginate
 from autobook.export.profile import Profile, load_profile
 from autobook.export.signature import page_signatures
 from autobook.export.style import FRAME_MM, OPENER_PREFIX, paint, rgb
+from autobook.files import read_json, replace, write_json
 from autobook.i18n import format_range
 from autobook.plan.models import BookPlan, Chapter, PlanPhoto
 from autobook.render.pages import (
@@ -55,6 +57,8 @@ from autobook.render.pages import (
 )
 from autobook.settings import Work, fotobuch_bin, no_window
 from autobook.thumbs import open_upright
+
+log = logging.getLogger("autobook.export")
 
 PROJECT = "book"
 COVER_GROUP = "00_cover"
@@ -164,7 +168,7 @@ class Made:
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(self.keys, indent=1), encoding="utf-8")
+        write_json(self.path, self.keys)
 
 
 def _stamp(path: str | Path) -> list:
@@ -327,7 +331,7 @@ def save_state(project_dir: Path, data) -> None:
     tmp = path.with_suffix(".yaml.tmp")
     with open(tmp, "w", encoding="utf-8") as f:
         _yaml().dump(data, f)
-    os.replace(tmp, path)
+    replace(tmp, path)
 
 
 def apply_order_and_weights(data, sort_keys: dict[str, str], weights: dict[str, float]) -> None:
@@ -401,6 +405,7 @@ def render_generated(plan: BookPlan, work: Work, profile: Profile, cat: Catalog,
                           lambda p=p, halves=halves, crop=crop, at=at:
                           spread_halves(p.path, *halves, px, spread_w, crop, at))
             except Exception:  # a broken file must not stop the export: the photo is left out
+                log.warning("left out of the book, cannot be read: %s", p.path, exc_info=True)
                 continue
             for name in (left, right):
                 gen.files[name] = work.render / name
@@ -422,6 +427,7 @@ def render_generated(plan: BookPlan, work: Work, profile: Profile, cat: Catalog,
                 style = "plain"
                 _plain(made, name, dst, px, paper)
         except Exception:  # a broken hero file must not stop the export
+            log.warning("plain chapter page %r, its photo cannot be read", ch.title, exc_info=True)
             style = "plain"
             _plain(made, name, dst, px, paper)
         gen.files[name] = dst
@@ -546,7 +552,7 @@ def export(plan: BookPlan, work: Work, profile: Profile | str | None = None, *, 
     project_dir = work.project_parent / PROJECT
     note = None
     if project_dir.exists() and not fresh:
-        before = (json.loads(work.manifest.read_text(encoding="utf-8")) if work.manifest.exists() else {}).get("profile")
+        before = read_json(work.manifest, {}).get("profile")
         if not before or before == profile.name or _same_pages(before, profile):
             return _update(plan, work, profile, fb, project_dir, progress, guides)
         note = f"new format ({before} -> {profile.name}): laid out from scratch"  # nothing of the old pages fits
@@ -863,7 +869,7 @@ def _fresh(plan, work, profile, fb, project_dir, progress, guides: bool, laid_ou
         manifest = {"project_dir": str(project_dir), "profile": profile.name, "fotobuch": fb.version(),
                     "chapters": [{"id": ch.id, "group": groups[ch.id]} for ch in plan.chapters],
                     "photos": photos, "cover": cover, "project_sha": project_sha(project_dir), **done.manifest}
-        work.manifest.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+        write_json(work.manifest, manifest, indent=2)
         return ExportResult(project_dir, done.pdf, done.pages, warnings, "fresh", done.blank)
     finally:
         cat.close()
@@ -960,7 +966,7 @@ def _update(plan, work, profile, fb, project_dir, progress, guides: bool | None 
         old["photos"] = photos
         old["chapters"] = [{"id": ch.id, "group": groups[ch.id]} for ch in plan.chapters]
         old["project_sha"] = project_sha(project_dir)
-        work.manifest.write_text(json.dumps(old, indent=2, ensure_ascii=False), encoding="utf-8")
+        write_json(work.manifest, old, indent=2)
         warnings.insert(0, f"update: {len(added)} added, {len(removed)} removed")
         return ExportResult(project_dir, done.pdf, done.pages, warnings, "update", done.blank)
     finally:
@@ -995,5 +1001,5 @@ def fix_dividers(work: Work, fb: Fotobuch | None = None) -> list[str]:
     warnings = export(BookPlan.load(work.plan), work, fb=fb).warnings
     manifest = json.loads(work.manifest.read_text(encoding="utf-8"))
     manifest["project_sha"] = None  # edited in Fotobuch: the next big change patches instead of starting over
-    work.manifest.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+    write_json(work.manifest, manifest, indent=2)
     return warnings

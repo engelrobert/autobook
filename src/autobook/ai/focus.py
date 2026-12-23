@@ -66,16 +66,15 @@ def find_focus(ai: AIClient, work: Work, ids, *, size: int = 512, chunk: int = 3
                 tokens += estimate_image_tokens(*_thumb_dims(work, pid, size))
             reqs.append(AIRequest(custom_id=cid, system=prompt, content=content, schema=SCHEMA, kind="focus",
                                   image_tokens=tokens))
-        out = ai.run(reqs, batch=batch, progress=progress)
-        for cid, res in out.items():
-            if res.error or not res.data:
-                continue
+
+        def keep(res) -> None:
             for rec in res.data.get("focus", []):
-                pid = aliases[cid].get(_alias(rec.get("id")))
+                pid = aliases[res.custom_id].get(_alias(rec.get("id")))
                 if pid:
                     cat.ai_put(f"focus|{pid}|{ai.model}|{ai.effort}|{version}|{size}", pid, "focus",
                                {"x": _unit(rec.get("x")), "y": _unit(rec.get("y"))})
-        cat.commit()
+
+        ai.run(reqs, batch=batch, progress=progress, keep=keep)
     known = known_focus(cat)
     return {i: known[i] for i in ids if i in known}
 

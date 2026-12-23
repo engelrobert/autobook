@@ -11,6 +11,7 @@ import blake3
 from PIL import Image, UnidentifiedImageError
 
 from autobook.discover.walk import long_path
+from autobook.thumbs import MAX_MEGAPIXELS
 
 try:  # HEIC/HEIF support
     import pillow_heif
@@ -125,6 +126,8 @@ def read_metadata(path: Path, photo_id: str | None = None) -> PhotoMeta:
             w, h = im.size
             fmt = (im.format or path.suffix.lstrip(".")).upper()
             exif = im.getexif()
+    except Image.DecompressionBombError as e:
+        raise ValueError(f"larger than {MAX_MEGAPIXELS} megapixels: {path}") from e
     except (UnidentifiedImageError, OSError) as e:
         raise ValueError(f"cannot open {path}: {e}") from e
 

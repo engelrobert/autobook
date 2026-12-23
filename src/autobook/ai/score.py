@@ -138,13 +138,9 @@ def score_photos(ai: AIClient, work: Work, events: dict[str, dict], photos: list
         return results
     reqs, alias_maps = build_requests(work, events, todo_by_event, priorities=priorities or [],
                                       version=version, prompt=prompt, size=size, chunk=chunk)
-    out = ai.run(reqs, batch=batch, progress=progress)
-    errors = []
-    for cid, res in out.items():
-        if res.error or not res.data:
-            errors.append(f"{cid}: {res.error}")
-            continue
-        aliases = alias_maps[cid]
+
+    def keep(res) -> None:
+        aliases = alias_maps[res.custom_id]
         for rec in res.data.get("photos", []):
             pid = aliases.get(_alias(rec.get("id")))
             if not pid:
@@ -161,6 +157,8 @@ def score_photos(ai: AIClient, work: Work, events: dict[str, dict], photos: list
             }
             results[pid] = clean
             cat.ai_put(cache_key(pid, ai.model, ai.effort, version, size), pid, "score", clean)
-    cat.kv_set("score_errors", errors)
+
+    out = ai.run(reqs, batch=batch, progress=progress, keep=keep)
+    cat.kv_set("score_errors", [f"{cid}: {res.error}" for cid, res in out.items() if res.error or not res.data])
     cat.commit()
     return results

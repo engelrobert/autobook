@@ -9,10 +9,12 @@ library folder (default ~/autobook); other work directories can be added with `a
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
 import secrets
+import sqlite3
 import string
 import subprocess
 import sys
@@ -25,7 +27,7 @@ from pathlib import Path
 from fastapi import Body, Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, Response
 
-from autobook.brief.models import Brief, Question
+from autobook.brief.models import Brief, Question, read_brief
 from autobook.brief.questions import (
     apply_answers,
     build_questions,
@@ -37,10 +39,13 @@ from autobook.cluster.folders import clean_label
 from autobook.discover.favourites import FOLDER_WORDS
 from autobook.discover.walk import IMAGE_EXTS
 from autobook.export.profile import load_profile
+from autobook.files import read_json, set_aside, warn_once, write_json, write_text
 from autobook.plan import history
 from autobook.plan.models import BookPlan
 from autobook.settings import Work
 from autobook.thumbs import MID_SIZE, ensure_thumb, preview_of
+
+log = logging.getLogger("autobook.web")
 
 PID = re.compile(r"^p[0-9a-f]{15}$")
 BAD_NAME = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
@@ -59,18 +64,30 @@ DATE_NAME = re.compile(r"^\s*(\d{4})[-_.]?(\d{2})(?:[-_.]?(\d{2}))?"
 WALK_LIMIT = 6000  # files looked at per folder tile (photo count and previews)
 
 
-def _read_json(path: Path, default=None):
-    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else default
+def plan_damage(work: Work) -> str | None:
+    """Why the book's plan cannot be read, or None. The plan is the person's own work: a damaged one must
+    never look like a book without a plan, or the next step would replace it."""
+    if not work.plan.exists():
+        return None
+    try:
+        BookPlan.load(work.plan)
+    except ValueError as e:  # not JSON, or not a plan
+        return f"{work.plan.name}: {str(e).splitlines()[0]}"
+    return None
 
 
 def register_book(library: Path, work: Path) -> None:
     """Remember a work directory outside the library (e.g. made with the CLI)."""
     reg = library / REGISTRY
-    data = _read_json(reg, {"extra": []})
+    data = read_json(reg)
+    if data is None:
+        if reg.exists():
+            set_aside(reg)
+        data = {"extra": []}
     path = str(Path(work).resolve())
     if path not in data["extra"]:
         data["extra"].append(path)
-        reg.write_text(json.dumps(data, indent=1), encoding="utf-8")
+        write_json(reg, data)
 
 
 def list_books(library: Path) -> dict[str, Work]:
@@ -79,7 +96,7 @@ def list_books(library: Path) -> dict[str, Work]:
     for d in sorted(library.iterdir()) if library.exists() else []:
         if d.is_dir() and ((d / "catalog.sqlite").exists() or (d / ".autobook-book").exists()):
             books[d.name] = Work(d)
-    for path in _read_json(library / REGISTRY, {"extra": []})["extra"]:
+    for path in read_json(library / REGISTRY, {"extra": []})["extra"]:
         p = Path(path)
         if p.is_dir() and (p / "catalog.sqlite").exists():
             name, k = p.name, 2
@@ -95,7 +112,7 @@ def _mtime(p: Path) -> float:
 
 def freshness(work: Work) -> dict:
     """Whether the pages and the print file still match the plan (both are made again on demand)."""
-    manifest = _read_json(work.manifest)
+    manifest = read_json(work.manifest)
     if not manifest:
         return {"layout_outdated": True, "print_outdated": True}
     from autobook.export.fotobuch import template_current
@@ -110,7 +127,7 @@ def freshness(work: Work) -> dict:
 def plan_now(work: Work) -> dict | None:
     """The saved plan, with the pages as they are laid out now (they are not written into the plan
     after each layout: that would make the layout look out of date)."""
-    plan, manifest = _read_json(work.plan), _read_json(work.manifest)
+    plan, manifest = read_json(work.plan), read_json(work.manifest)
     if plan and manifest and manifest.get("pages") and not freshness(work)["layout_outdated"]:
         for ch in plan.get("chapters", []):
             if ch["id"] in manifest["pages"]:
@@ -119,9 +136,9 @@ def plan_now(work: Work) -> dict | None:
 
 
 def book_info(name: str, work: Work) -> dict:
-    summary = _read_json(work.summary)
-    plan = _read_json(work.plan)
-    manifest = _read_json(work.manifest)
+    summary = read_json(work.summary)
+    plan = read_json(work.plan)
+    manifest = read_json(work.manifest)
     fresh = freshness(work)
     printed = manifest and not fresh["print_outdated"]
     state = ("printed" if printed else "exported" if manifest else "planned" if plan
@@ -130,7 +147,7 @@ def book_info(name: str, work: Work) -> dict:
     roots = cat.kv_get("roots", []) if cat else []
     if cat:
         cat.close()
-    profile = (plan or {}).get("book", {}).get("profile") or _read_json(work.brief, {}).get("profile") or "square-21"
+    profile = (plan or {}).get("book", {}).get("profile") or read_json(work.brief, {}).get("profile") or "square-21"
     in_book = sum(len(c.get("photos", [])) + (1 if (c.get("divider") or {}).get("photo") else 0)
                   for c in (plan or {}).get("chapters", []))
     return {"name": name, "state": state, "folder": roots[0] if roots else None, "profile": profile,
@@ -142,6 +159,20 @@ def book_info(name: str, work: Work) -> dict:
             "cover": (plan or {}).get("book", {}).get("cover_photo") or _sample_photo(summary),
             "updated": max((p.stat().st_mtime for p in (work.plan, work.summary, work.brief) if p.exists()),
                            default=0)}
+
+
+def shelf_card(name: str, work: Work) -> dict:
+    """book_info for the shelf: a book that cannot be read says so and leaves the others alone."""
+    try:
+        info, why = book_info(name, work), plan_damage(work)
+    except Exception as e:  # noqa: BLE001 - whatever is wrong with this one book
+        info, why = {}, f"{type(e).__name__}: {e}"
+    if why:
+        warn_once(log, "the book %r cannot be read: %s", name, why)
+        info = {"name": name, "profile": "square-21", "in_book": 0, "photos": 0, "date_from": None, "date_to": None,
+                "title": None, "cover": None, "updated": _mtime(work.plan), "folder": None, "layout_outdated": True,
+                "print_outdated": True, **info, "state": "damaged"}
+    return info
 
 
 def _sample_photo(summary: dict | None) -> str | None:
@@ -213,11 +244,14 @@ def book_folders(library: Path) -> dict[str, str]:
         marker = work.root / ".autobook-book"
         roots = [marker.read_text(encoding="utf-8").strip()] if marker.exists() else []
         if not roots and work.catalog.exists():
-            cat = Catalog(work.catalog)
             try:
-                roots = cat.kv_get("roots", [])
-            finally:
-                cat.close()
+                cat = Catalog(work.catalog)
+                try:
+                    roots = cat.kv_get("roots", [])
+                finally:
+                    cat.close()
+            except sqlite3.DatabaseError as e:
+                log.warning("cannot read %s: %s", work.catalog, e)
         for r in roots:
             out.setdefault(_folder_key(r), name)
     return out
@@ -281,9 +315,13 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
             job.update(stage=stage, done=done, total=total)
 
         def run() -> None:
+            what, start = f"{kind or 'job'} {jid}" + (f" of {book_name!r}" if book_name else ""), time.monotonic()
+            log.info("%s: started", what)
             try:
                 job.update(status="done", result=fn(progress))
+                log.info("%s: done after %.0f s", what, time.monotonic() - start)
             except Exception as e:
+                log.exception("%s: failed after %.0f s (step %r)", what, time.monotonic() - start, job["stage"])
                 job.update(status="error", error=f"{type(e).__name__}: {e}")
         threading.Thread(target=run, daemon=True, name=f"autobook-job-{jid}").start()
         return {"job": jid}
@@ -396,7 +434,7 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
         from autobook.export.profile import available_profiles, load_profile
         from autobook.export.style import FRAME_MM, SWATCHES, ink_for
 
-        return {"books": [{**book_info(n, w), "job": running_job(n)} for n, w in list_books(library).items()],
+        return {"books": [{**shelf_card(n, w), "job": running_job(n)} for n, w in list_books(library).items()],
                 "library": str(library), "ai_available": ai_ready(),
                 "version": updater.status()["current"], "updates": updater.enabled or bool(updater.status()["feed"]),
                 "swatches": [{"key": k, "bg": v, "ink": ink_for(v)} for k, v in SWATCHES.items()],
@@ -467,12 +505,46 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
         while name in existing or (library / name).exists():
             name, k = f"{base} ({k})", k + 1
         work = Work(library / name).ensure()
-        (work.root / ".autobook-book").write_text(str(folder), encoding="utf-8")
+        write_text(work.root / ".autobook-book", str(folder))
 
         def scan(progress):
             with lock(name):
                 return run_scan([folder], work, progress=progress)
         return {**start_job(scan, name, "scan"), "book": name}
+
+    @app.post("/api/books/{name}/scan")
+    def scan_on(name: str, _=Depends(auth)):
+        """Go on with a scan that did not finish (autobook was closed): what it had found is still there."""
+        from autobook.pipeline.scan import run_scan
+
+        work = book(name)
+        if (job := running_job(name)) and job["kind"] == "scan":
+            return {"job": job["id"]}
+        marker = work.root / ".autobook-book"
+        folder = Path(marker.read_text(encoding="utf-8").strip()) if marker.exists() else None
+        if work.summary.exists() or folder is None:
+            raise HTTPException(409, "this book has no unfinished scan")
+        if not folder.is_dir():
+            raise HTTPException(422, {"message": f"the folder is not there: {folder}", "folder": str(folder)})
+
+        def scan(progress):
+            with lock(name):
+                return run_scan([folder], work, progress=progress)
+        return start_job(scan, name, "scan")
+
+    @app.post("/api/books/{name}/restore")
+    def restore(name: str, _=Depends(auth)):
+        """The last good version of a damaged plan takes its place. The damaged file is kept under another name."""
+        work = book(name)
+        with lock(name):
+            if plan_damage(work) is None:
+                raise HTTPException(409, "this book is not damaged")
+            good = history.last_good(work.plan_history)
+            log.warning("restoring %r: damaged plan kept as %s", name, set_aside(work.plan).name)
+            if good:
+                good[0].save(work.plan)
+                history.back_to(work.plan_history, good[0])
+        return {"restored": good is not None}
 
     # ── one book ─────────────────────────────────────────────────────────
     @app.get("/api/books/{name}/state")
@@ -480,34 +552,50 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
         from autobook.discover.favourites import level
 
         work = book(name)
-        brief = _read_json(work.brief, {})
+        if why := plan_damage(work):
+            good = history.last_good(work.plan_history)
+            raise HTTPException(409, {"damaged": True, "message": why, "last_good": good and {
+                "time": good[1].isoformat(timespec="seconds"), "photos": good[0].photo_count(),
+                "chapters": len(good[0].chapters)}})
+        brief = read_json(work.brief, {})
         markers = brief.get("favourite_markers", []) if brief.get("favourites_mode") != "ignore" else []
-        cat = Catalog(work.catalog)
         try:
-            blur = set(cat.kv_get("blur", []))
-            roots = cat.kv_get("roots", [])
-            photos = {p["id"]: {"taken": p["taken"], "event": p["event_id"], "dup": p["dup_group"],
-                                "local": p["local_score"], "blur": p["id"] in blur,
-                                "w": p["width"], "h": p["height"], "fav": level(p["path"], roots, markers)}
-                      for p in cat.joined()}
-            cost = cat.total_cost()
-        finally:
-            cat.close()
-        manifest = _read_json(work.manifest)
-        summary = _read_json(work.summary)
+            cat = Catalog(work.catalog)
+            try:
+                blur = set(cat.kv_get("blur", []))
+                roots = cat.kv_get("roots", [])
+                photos = {p["id"]: {"taken": p["taken"], "event": p["event_id"], "dup": p["dup_group"],
+                                    "local": p["local_score"], "blur": p["id"] in blur,
+                                    "w": p["width"], "h": p["height"], "fav": level(p["path"], roots, markers)}
+                          for p in cat.joined()}
+                cost = cat.total_cost()
+            finally:
+                cat.close()
+        except sqlite3.DatabaseError as e:
+            if isinstance(e, sqlite3.OperationalError):  # busy, disk full, …: not damaged
+                raise
+            warn_once(log, "cannot read %s: %s", work.catalog, e)
+            raise HTTPException(409, {"damaged": True, "catalog": True, "folder": str(work.root),
+                                      "message": f"{work.catalog.name}: {e}"}) from e
+        manifest = read_json(work.manifest)
+        summary = read_json(work.summary)
+        if summary is None and work.summary.exists():
+            from autobook.pipeline.scan import summary_again
+
+            summary = summary_again(work)
         info = book_info(name, work)
         suggest = ({"highlights": suggested_target(summary, "highlights"),
                     "complete": suggested_target(summary, "complete"),
                     "favourites": (summary.get("favourites") or {}).get("any", 0)} if summary else {})
         return {"name": name, "info": info, "summary": summary, "suggest": suggest,
-                "questions": _read_json(work.questions), "brief": _read_json(work.brief),
-                "questions_meta": _read_json(work.root / QUESTIONS_META, {}),
+                "questions": read_json(work.questions), "brief": read_json(work.brief),
+                "questions_meta": read_json(work.root / QUESTIONS_META, {}),
                 "plan": plan_now(work), "photos": photos, "cost": round(cost, 4),
-                "gold": _read_json(work.root / "gold.json", {"favourites": []}),
+                "gold": read_json(work.root / "gold.json", {"favourites": []}),
                 "exported": manifest is not None, "ai_available": ai_ready(),
                 "job": running_job(name), "layout_outdated": info["layout_outdated"],
                 "print_outdated": info["print_outdated"],
-                "release": None if info["print_outdated"] else _read_json(work.root / RELEASE),
+                "release": None if info["print_outdated"] else read_json(work.root / RELEASE),
                 "focus": _focus_points(work), **_sizes(work)}
 
     def _focus_points(work: Work) -> dict:
@@ -523,17 +611,13 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
             cat.close()
         return {i: known[i] for i in book_photo_ids(BookPlan.load(work.plan)) if i in known}
 
-    def _brief(work: Work) -> Brief | None:
-        data = _read_json(work.brief)
-        return Brief.model_validate(data) if data else None
-
     def _sizes(work: Work) -> dict:
         """How far the photo-count slider goes, and the counts that fill whole pages."""
         from autobook.pipeline.resize import estimate_pages, favourite_ids, fit_points, reserve
 
         if not work.plan.exists():
             return {"capacity": 0, "least": 0, "fit_points": [], "pages_estimate": 0}
-        plan, brief = BookPlan.load(work.plan), _brief(work)
+        plan, brief = BookPlan.load(work.plan), read_brief(work.brief)
         count = sum(len(c.photos) for c in plan.chapters)
         capacity = count + sum(len(v) for v in reserve(work, plan, brief).values())
         favs = favourite_ids(work, plan, brief)  # must-haves and photos put in by hand never go
@@ -559,7 +643,7 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
         work = book(name)
         if not work.plan.exists():
             raise HTTPException(409, "no selection yet")
-        plan, brief = BookPlan.model_validate(plan_now(work)), _brief(work)
+        plan, brief = BookPlan.model_validate(plan_now(work)), read_brief(work.brief)
         chapter = body.get("chapter")
         if chapter is not None and chapter not in {c.id for c in plan.chapters}:
             raise HTTPException(422, "unknown chapter")
@@ -577,16 +661,15 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
         work = book(name)
         if not work.summary.exists():
             raise HTTPException(409, "the folder has not been scanned yet")
-        summary = _read_json(work.summary)
+        summary = read_json(work.summary)
         lang = body.get("ui_language", "en")
         use_ai = bool(body.get("ai"))
 
         def make(progress):
             with lock(name):
                 qs = build_questions(summary, work, ai_for(work, body.get("effort", "high")) if use_ai else None, lang)
-            work.questions.write_text(json.dumps([q.model_dump() for q in qs], indent=2, ensure_ascii=False),
-                                      encoding="utf-8")
-            (work.root / QUESTIONS_META).write_text(json.dumps({"lang": lang, "ai": use_ai}), encoding="utf-8")
+            write_json(work.questions, [q.model_dump() for q in qs], indent=2)
+            write_json(work.root / QUESTIONS_META, {"lang": lang, "ai": use_ai})
             return [q.model_dump() for q in qs]
         return start_job(make, name, "questions")
 
@@ -594,8 +677,8 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
     def settings(name: str, body: dict = Body(...), _=Depends(auth)):
         """Answers + run settings -> brief.json (no AI run yet)."""
         work = book(name)
-        summary = _read_json(work.summary)
-        qs = [Question(**q) for q in _read_json(work.questions, [])]
+        summary = read_json(work.summary)
+        qs = [Question(**q) for q in read_json(work.questions, [])]
         brief = apply_answers(qs, body.get("answers", {}), summary, favourite_counter(work))
         s = body.get("settings", {})
         if s.get("profile"):
@@ -612,7 +695,7 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
         if s.get("effort"):
             brief.effort = str(s["effort"])
         brief.target_pages = max(24, round(brief.target_photos / brief.photos_per_page))
-        work.brief.write_text(brief.dump(), encoding="utf-8")
+        write_text(work.brief, brief.dump())
         return json.loads(brief.dump())
 
     @app.get("/api/books/{name}/estimate")
@@ -620,8 +703,8 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
         from autobook.ai.client import estimate_book
 
         work = book(name)
-        summary = _read_json(work.summary, {})
-        brief = Brief.model_validate_json(work.brief.read_text(encoding="utf-8")) if work.brief.exists() else Brief()
+        summary = read_json(work.summary, {})
+        brief = read_brief(work.brief) or Brief()
         chapters = max(1, len({e["days"][0] for e in summary.get("events", []) if e.get("days")}))
         n = summary.get("photos", 0)
         if brief.favourites_mode == "best" and brief.favourite_markers:
@@ -639,7 +722,9 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
         from autobook.pipeline.select import build_plan
 
         work = book(name)
-        brief = Brief.model_validate_json(work.brief.read_text(encoding="utf-8"))
+        brief = read_brief(work.brief)
+        if brief is None:
+            raise HTTPException(409, "no wishes yet")
 
         def make(progress):
             with lock(name):
@@ -706,7 +791,7 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
                     plan = BookPlan.load(work.plan)
                     _focus(work, plan, progress)
                     r = export(plan, work, profile=None, fresh=bool(body.get("fresh")), progress=progress)
-                    brief = _brief(work)
+                    brief = read_brief(work.brief)
                     for _ in range(3):  # too short for the printer: more photos instead of blank pages
                         if not (r.blank_pages and plan.book.auto_fit):
                             break
@@ -716,7 +801,7 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
                                                 target=target)
                         if not added:  # nothing left to add: the blank pages stay
                             break
-                        history.push(work.plan_history, _read_json(work.plan), "")
+                        history.push(work.plan_history, read_json(work.plan), "")
                         plan.save(work.plan)
                         r = export(plan, work, profile=None, progress=progress)
                         filled += len(added)
@@ -733,7 +818,7 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
         Only for books made with AI; without it the photos are simply centred."""
         from autobook.ai.focus import book_photo_ids, find_focus, missing_focus
 
-        brief = _brief(work)
+        brief = read_brief(work.brief)
         if not ai_ready() or plan.selection != "ai" or (brief is not None and not brief.use_ai):
             return
         cat = Catalog(work.catalog)
@@ -747,7 +832,7 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
         try:
             find_focus(ai_for(work, brief.effort if brief else "high"), work, todo, batch=False)
         except Exception:  # noqa: BLE001 - the layout goes on with centred photos
-            pass
+            log.warning("no focus points for %d photos of %s", len(todo), work.root.name, exc_info=True)
 
     @app.post("/api/books/{name}/titles")
     def suggest_titles(name: str, body: dict = Body(default={}), _=Depends(auth)):
@@ -765,7 +850,7 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
             raise HTTPException(404, "no book plan yet")
         if not ai_ready():
             raise HTTPException(422, "no OpenAI key")
-        brief = _brief(work)
+        brief = read_brief(work.brief)
         tone = str(body.get("tone") or (brief.title_tone if brief else "warm"))
         if tone not in ALLOWED["title_tone"]:
             raise HTTPException(422, f"unknown tone {tone!r}")
@@ -817,7 +902,7 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
         return start_job(make, name, "release")
 
     def _project(work: Work) -> Path:
-        m = _read_json(work.manifest)
+        m = read_json(work.manifest)
         if not m:
             raise HTTPException(404, "not exported yet")
         return Path(m["project_dir"])
@@ -830,7 +915,7 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
         return FileResponse(p, media_type="application/pdf", filename=f"{name}{'-druck' if final else ''}.pdf")
 
     def _print_files(work: Work) -> list[Path]:
-        return [Path(f) for f in (_read_json(work.root / RELEASE) or {}).get("files", [])]
+        return [Path(f) for f in (read_json(work.root / RELEASE) or {}).get("files", [])]
 
     @app.get("/api/books/{name}/print-file/{i}")
     def print_file(name: str, i: int, _=Depends(auth)):
@@ -887,8 +972,7 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
     def save_gold(name: str, body: dict = Body(...), _=Depends(auth)):
         work = book(name)
         favs = [f for f in body.get("favourites", []) if isinstance(f, str) and PID.match(f)]
-        (work.root / "gold.json").write_text(json.dumps({"favourites": sorted(set(favs))}, indent=1),
-                                             encoding="utf-8")
+        write_json(work.root / "gold.json", {"favourites": sorted(set(favs))})
         return {"ok": True, "count": len(set(favs))}
 
     return app

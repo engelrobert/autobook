@@ -24,6 +24,10 @@ autobook picks the photos, builds chapters and titles, and hands the layout to
 Fotobuch comes with the Windows app. A log for troubleshooting is in
 `%LocalAppData%\autobook\Logs\autobook.log`.
 
+You can close autobook at any time, also while it works: what it has found out about your photos and every
+AI answer it already has is kept, and when you start that step again only the rest is done. If a book's file
+is ever damaged, autobook offers its last good version and keeps the damaged file next to it.
+
 ## Install on Linux (or Windows from source)
 
 1. Python 3.12+ and [uv](https://docs.astral.sh/uv/).

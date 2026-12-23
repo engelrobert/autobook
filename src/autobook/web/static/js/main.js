@@ -14,6 +14,7 @@ import { selection } from "./screens/selection.js";
 import { bookStep } from "./screens/book.js";
 import { printStep } from "./screens/print.js";
 import { gold } from "./screens/gold.js";
+import { damaged } from "./screens/damaged.js";
 import { closeLightbox } from "./screens/lightbox.js";
 
 const STEPS = ["photos", "wishes", "selection", "book", "print"];
@@ -42,6 +43,7 @@ async function route() {
       B = await loadBook(parts[1]);
     } catch (e) {
       header();
+      if (e.data?.damaged) return damaged(parts[1], e.data);
       show(el("div", { class: "page" }, el("h1", {}, t("err.title")), el("p", { class: "lead" }, e.message),
         el("a", { class: "btn", href: "#/" }, t("nav.books"))));
       return;

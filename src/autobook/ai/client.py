@@ -9,14 +9,18 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import math
+import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from importlib import resources
 
 from autobook.catalog import Catalog
+
+log = logging.getLogger("autobook.ai")
 
 DEFAULT_MODEL = "gpt-6-luna"
 DEFAULT_EFFORT = "high"  # max was ~5 min for 32 photos in the first live test (2026-10-30)
@@ -183,6 +187,7 @@ class AIClient:
         self.effort = effort
         self.calls: dict[str, int] = {}  # per task kind, for the error summary
         self.errors: list[dict] = []  # failed requests: {kind, id, error}
+        self._keeping = threading.Lock()  # one answer is stored at a time
 
     def _model(self, req: AIRequest) -> str:
         return req.model or self.model
@@ -249,20 +254,25 @@ class AIClient:
 
     def run(self, reqs: list[AIRequest], *, batch: bool | None = None,
             progress: Callable[[str, int, int], None] | None = None,
-            poll_seconds: float = 20.0) -> dict[str, AIResult]:
+            poll_seconds: float = 20.0, keep: Callable[[AIResult], None] | None = None) -> dict[str, AIResult]:
         """Run requests directly (parallel) or through the Batch API (50% cheaper, up to 24 h).
+
+        keep(result) stores a good answer in the catalog. It is called as soon as the answer is there (from
+        the thread that got it, never two at once) and committed: an answer that was paid for is not lost
+        when autobook is closed or fails before the last one has arrived.
 
         batch=None decides automatically: batch only when the estimated cost exceeds AUTO_BATCH_USD,
         because a batch can take hours and saves little on a normal book.
         """
         if not reqs:
             return {}
-        out = self._run(reqs, batch, progress, poll_seconds)
+        out = self._run(reqs, batch, progress, poll_seconds, keep)
         by_id = {r.custom_id: r for r in reqs}
         for cid, res in out.items():
             kind = by_id[cid].kind
             self.calls[kind] = self.calls.get(kind, 0) + 1
             if res.error:
+                log.warning("AI %s call %s failed: %s", kind, cid, res.error)
                 self.errors.append({"kind": kind, "id": cid, "error": res.error})
         return out
 
@@ -279,7 +289,15 @@ class AIClient:
                          f"({errs[0]['error'][:160]}); {self.FALLBACK.get(kind, 'autobook used its offline choice')}")
         return lines
 
-    def _run(self, reqs: list[AIRequest], batch: bool | None, progress, poll_seconds: float) -> dict[str, AIResult]:
+    def _keep(self, res: AIResult, keep) -> AIResult:
+        if keep is not None and res.data and not res.error:
+            with self._keeping:
+                keep(res)
+                self.catalog.commit()
+        return res
+
+    def _run(self, reqs: list[AIRequest], batch: bool | None, progress, poll_seconds: float,
+             keep=None) -> dict[str, AIResult]:
         est_direct = sum(self.estimate(r) for r in reqs)
         if batch is None:
             batch = len(reqs) > 1 and est_direct > AUTO_BATCH_USD
@@ -288,13 +306,19 @@ class AIClient:
         if not batch:
             out: dict[str, AIResult] = {}
             with ThreadPoolExecutor(self.concurrency) as ex:
-                for i, res in enumerate(ex.map(self._call_one, reqs), 1):
-                    out[res.custom_id] = res
-                    progress("ai", i, len(reqs))
-            return out
+                try:
+                    calls = [ex.submit(lambda r: self._keep(self._call_one(r), keep), r) for r in reqs]
+                    for i, call in enumerate(as_completed(calls), 1):
+                        res = call.result()
+                        out[res.custom_id] = res
+                        progress("ai", i, len(reqs))
+                except BaseException:  # stopped: the calls under way are kept, no new one is started (or paid)
+                    ex.shutdown(wait=False, cancel_futures=True)
+                    raise
+            return {r.custom_id: out[r.custom_id] for r in reqs}
         out = {}
         for chunk in self._batch_chunks(reqs):
-            out.update(self._run_batch(chunk, progress, poll_seconds))
+            out.update(self._run_batch(chunk, progress, poll_seconds, keep))
         return out
 
     # batch ------------------------------------------------------------------
@@ -316,7 +340,7 @@ class AIClient:
             chunks.append(cur)
         return chunks
 
-    def _run_batch(self, reqs: list[AIRequest], progress, poll_seconds: float) -> dict[str, AIResult]:
+    def _run_batch(self, reqs: list[AIRequest], progress, poll_seconds: float, keep=None) -> dict[str, AIResult]:
         by_id = {r.custom_id: r for r in reqs}
         data = b"".join(self._jsonl_line(r) for r in reqs)
         uploaded = self.sdk.files.create(file=("autobook-batch.jsonl", data), purpose="batch")
@@ -351,7 +375,7 @@ class AIClient:
                         err = line.get("error") or (resp.get("body") or {}).get("error") or {}
                         out[req.custom_id] = AIResult(req.custom_id, error=f"batch item failed: {err}")
                         continue
-                    out[req.custom_id] = self._result(req, resp.get("body") or {}, batch=True)
+                    out[req.custom_id] = self._keep(self._result(req, resp.get("body") or {}, batch=True), keep)
         finally:
             for fid in file_ids:  # thumbnails must not stay stored at OpenAI
                 try:

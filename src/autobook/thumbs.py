@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 
 from PIL import Image, ImageOps
 
 from autobook.discover.walk import long_path
+from autobook.files import replace
+
+# Pillow refuses pictures of more than twice this many pixels (its own limit, 179 megapixels, would
+# refuse photos from phones with 200). A picture beyond it is left out of the scan, with the reason.
+MAX_MEGAPIXELS = 300
+Image.MAX_IMAGE_PIXELS = MAX_MEGAPIXELS * 1_000_000 // 2
+warnings.filterwarnings("ignore", category=Image.DecompressionBombWarning)  # above half of it: just large
 
 AI_SIZE = 1024
 UI_SIZE = 320
@@ -32,13 +40,18 @@ def make_thumbs(src: str | Path, pid: str, thumbs_root: Path, sizes=SIZES) -> Im
     targets = [(s, thumb_path(thumbs_root, pid, s)) for s in sorted(sizes, reverse=True)]
     smallest = None
     if all(p.exists() for _, p in targets):
-        return Image.open(targets[-1][1]).convert("RGB")
+        try:
+            return Image.open(targets[-1][1]).convert("RGB")
+        except OSError:  # cut off when the computer went down: made again
+            pass
     im = open_upright(src, draft=max(sizes))
     for size, p in targets:
         p.parent.mkdir(parents=True, exist_ok=True)
         im = im.copy()
         im.thumbnail((size, size), Image.Resampling.LANCZOS)
-        im.save(p, "JPEG", quality=85, optimize=True)  # no exif= → EXIF/GPS stripped
+        tmp = p.with_suffix(".tmp")
+        im.save(tmp, "JPEG", quality=85, optimize=True)  # no exif= → EXIF/GPS stripped
+        replace(tmp, p)
         smallest = im
     return smallest
 

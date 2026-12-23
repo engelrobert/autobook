@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-import json
+import logging
 import os
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager, nullcontext
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -17,22 +19,52 @@ from autobook.discover.favourites import describe as describe_favourites
 from autobook.discover.favourites import detect as detect_favourites
 from autobook.discover.metadata import PhotoMeta, content_id, read_metadata
 from autobook.discover.walk import scan as walk
+from autobook.files import write_json
 from autobook.select.scoring import local_scores
 from autobook.settings import Work
 from autobook.thumbs import make_thumbs
 
+log = logging.getLogger("autobook.scan")
 Progress = Callable[[str, int, int], None]
+SAVE_EVERY = 25  # photos: what a scan has found so far is kept when autobook is closed in between
+BIG_PIXELS = 80_000_000  # pictures larger than this are opened one at a time (200 megapixels take 600 MB)
 
 
 def _noop(stage: str, done: int, total: int) -> None:
     pass
 
 
+def _each(fn: Callable, items: Iterable, workers: int) -> Iterator:
+    """fn(item) in parallel, the results in order. When the caller stops, the items still waiting are dropped."""
+    with ThreadPoolExecutor(workers) as ex:
+        try:
+            yield from ex.map(fn, items)
+        finally:
+            ex.shutdown(wait=False, cancel_futures=True)
+
+
+@contextmanager
+def _saving(cat: Catalog) -> Iterator[Callable[[int], None]]:
+    """Results per photo stand on their own: they are saved every few photos, and also when the scan stops."""
+    try:
+        yield lambda i: cat.commit() if i % SAVE_EVERY == 0 else None
+    finally:
+        cat.commit()
+
+
 def run_scan(roots: list[Path], work: Work, *, progress: Progress = _noop,
              workers: int | None = None) -> dict:
-    """Scan roots into the work dir's catalog. Safe to re-run: unchanged files are skipped."""
+    """Scan roots into the work dir's catalog. Safe to re-run: unchanged files are skipped, and a scan
+    that was stopped goes on where it was."""
     work.ensure()
     cat = Catalog(work.catalog)
+    try:
+        return _scan(cat, roots, work, progress, workers)
+    finally:
+        cat.close()
+
+
+def _scan(cat: Catalog, roots: list[Path], work: Work, progress: Progress, workers: int | None) -> dict:
     found = walk([Path(r) for r in roots], exclude=[work.root])
     workers = workers or min(8, (os.cpu_count() or 2))
     total = len(found.files)
@@ -52,41 +84,46 @@ def run_scan(roots: list[Path], work: Work, *, progress: Progress = _noop,
             return read_metadata(p, content_id(p))
         except (ValueError, OSError) as e:
             return (str(p), str(e))
+        except Exception as e:  # noqa: BLE001 - one odd file must not stop a scan of 1000 photos
+            log.warning("left out: %s", p, exc_info=True)
+            return (str(p), f"{type(e).__name__}: {e}")
 
     metas: dict[str, PhotoMeta] = {}
-    with ThreadPoolExecutor(workers) as ex:
-        for i, res in enumerate(ex.map(meta_job, found.files), 1):
+    with _saving(cat) as saved:
+        for i, res in enumerate(_each(meta_job, found.files, workers), 1):
             if isinstance(res, tuple):
                 errors.append(res)
             elif res.id in metas:  # identical file in two places: keep the first path
                 errors.append((res.path, f"duplicate of {metas[res.id].path}"))
             else:
                 metas[res.id] = res
+                cat.upsert_photo(res)
+            saved(i)
             progress("metadata", i, total)
-    cat.deactivate_all()
-    for m in metas.values():
-        cat.upsert_photo(m)
+    cat.deactivate_others(metas)
     cat.commit()
 
     # 2. thumbnails + image analysis (only for photos without analysis)
     done_analysis = cat.analysis()
     todo = [m for m in metas.values() if m.id not in done_analysis or done_analysis[m.id]["phash"] is None]
+    one_big = threading.Lock()
 
     def analysis_job(m: PhotoMeta) -> tuple[str, dict] | tuple[str, str]:
         try:
-            thumb = make_thumbs(m.path, m.id, work.root / "thumbs")
+            with one_big if m.width * m.height > BIG_PIXELS else nullcontext():
+                thumb = make_thumbs(m.path, m.id, work.root / "thumbs")
             return m.id, analyze_image(thumb, path=m.path, camera=m.camera, fmt=m.format)
         except Exception as e:  # corrupt files must not stop a 1000-photo scan
             return m.id, f"analysis failed: {e}"
 
-    with ThreadPoolExecutor(workers) as ex:
-        for i, (pid, res) in enumerate(ex.map(analysis_job, todo), 1):
+    with _saving(cat) as saved:
+        for i, (pid, res) in enumerate(_each(analysis_job, todo, workers), 1):
             if isinstance(res, str):
                 errors.append((metas[pid].path, res))
             else:
                 cat.upsert_analysis(pid, **res)
+            saved(i)
             progress("analysis", i, len(todo))
-    cat.commit()
 
     # 3. events, places, duplicates, local scores (always recomputed: cheap)
     photos = [p for p in cat.joined() if p.get("phash")]
@@ -110,8 +147,19 @@ def run_scan(roots: list[Path], work: Work, *, progress: Progress = _noop,
     cat.commit()
 
     summary = build_summary(cat, events, len(photos), errors)
-    work.summary.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
-    cat.close()
+    write_json(work.summary, summary, indent=2)
+    return summary
+
+
+def summary_again(work: Work) -> dict:
+    """summary.json made anew from the catalog (it was damaged): everything in it is also there."""
+    cat = Catalog(work.catalog)
+    try:
+        photos = sum(1 for p in cat.joined() if p.get("phash"))
+        summary = build_summary(cat, cat.events(), photos, cat.kv_get("scan_errors", []))
+    finally:
+        cat.close()
+    write_json(work.summary, summary, indent=2)
     return summary
 
 

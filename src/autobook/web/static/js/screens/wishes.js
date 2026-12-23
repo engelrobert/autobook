@@ -3,7 +3,7 @@
 
 import { keyDialog } from "../appinfo.js";
 import { G, api, bookApi, bookUrl, profileOf, runJob, thumbUrl } from "../api.js";
-import { el, icon, show } from "../dom.js";
+import { el, icon, show, toast } from "../dom.js";
 import { dateRange, getLang, num, shortDay, t } from "../i18n.js";
 
 const SKIP = new Set(["target_photos"]);  // answered by the thickness slider
@@ -30,10 +30,25 @@ function loading(text) {
   return el("div", { class: "page" }, el("div", { class: "loading" }, el("span", { class: "spinner" }), text));
 }
 
+// autobook was closed while it looked at the photos: what it had found is kept, and it goes on from there
+function unfinishedScan(B) {
+  const btn = el("button", { class: "btn primary", onclick: async () => {
+    btn.disabled = true;
+    try {
+      await api("POST", bookApi(B.name, "scan"));
+      location.hash = bookUrl(B.name, "making");
+    } catch (e) {
+      btn.disabled = false;
+      toast(e.data?.folder ? t("wishes.folderGone", { folder: e.data.folder }) : t("err.short", { msg: e.message }), { ms: 12000 });
+    }
+  } }, t("wishes.scanOn"));
+  show(el("div", { class: "page" }, el("h1", {}, t("wishes.notScanned")), el("p", { class: "lead" }, t("wishes.scanKept")), el("div", { class: "row" }, btn)));
+}
+
 export async function wishes(B) {
   if (!B.summary) {
     if (B.job) location.hash = bookUrl(B.name, "making");
-    else show(el("div", { class: "page" }, el("h1", {}, t("wishes.notScanned")), el("a", { class: "btn", href: "#/new" }, t("books.new"))));
+    else unfinishedScan(B);
     return;
   }
   const meta = B.questions_meta || {};

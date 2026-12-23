@@ -15,6 +15,7 @@ from pathlib import Path
 
 import typer
 
+from autobook.files import write_json, write_text
 from autobook.settings import Work
 
 app = typer.Typer(no_args_is_help=True, add_completion=False, help=__doc__)
@@ -102,7 +103,7 @@ def brief(work: Path = WorkOpt, ai: bool = typer.Option(False, help="Let the AI 
     if factory is not None:
         _confirm_upload(w, yes)
     qs = build_questions(summary, w, factory() if factory else None, lang)
-    w.questions.write_text(json.dumps([q.model_dump() for q in qs], indent=2, ensure_ascii=False), encoding="utf-8")
+    write_json(w.questions, [q.model_dump() for q in qs], indent=2)
     answers = {} if defaults else wizard(qs, lambda text, default: typer.prompt(text, default=default))
     b = apply_answers(qs, answers, summary, favourite_counter(w))
     if per_page:
@@ -111,7 +112,7 @@ def brief(work: Path = WorkOpt, ai: bool = typer.Option(False, help="Let the AI 
         b.target_photos = photos
     if photos or per_page:
         b.target_pages = max(24, round(b.target_photos / b.photos_per_page))
-    w.brief.write_text(b.dump(), encoding="utf-8")
+    write_text(w.brief, b.dump())
     typer.echo(f"brief.json: {b.scope}, ~{b.target_photos} photos, chapters by {b.chaptering}, "
                f"language {b.language}, ~{b.photos_per_page:g} per page, people "
                f"{'no target' if b.people_share is None else f'{b.people_share:.0%}'}, "

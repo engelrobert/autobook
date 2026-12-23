@@ -8,6 +8,7 @@ import json
 from datetime import datetime
 from pathlib import Path
 
+from autobook.files import write_json
 from autobook.plan.models import BookPlan
 
 STEPS = 50  # how far Undo goes back
@@ -38,7 +39,7 @@ def push(folder: Path, before: dict, label: str) -> None:
     folder.mkdir(parents=True, exist_ok=True)
     now = datetime.now()
     entry = now.strftime("%Y%m%d-%H%M%S-%f")
-    (folder / f"plan-{entry}.json").write_text(json.dumps(before, indent=1, ensure_ascii=False), encoding="utf-8")
+    write_json(folder / f"plan-{entry}.json", before)
     entries = [*_read(folder), {"id": entry, "label": label[:120], "time": now.isoformat(timespec="seconds"),
                                 "sig": signature(BookPlan.model_validate(before))}][-STEPS:]
     _write(folder, entries)
@@ -47,6 +48,16 @@ def push(folder: Path, before: dict, label: str) -> None:
     for f in files[1:-FILES]:
         if f.name not in listed:
             f.unlink()
+
+
+def last_good(folder: Path) -> tuple[BookPlan, datetime] | None:
+    """The newest version on disk that can be read, and when it was replaced (to repair a damaged plan)."""
+    for f in sorted(folder.glob("plan-*.json"), reverse=True):
+        try:
+            return BookPlan.load(f), datetime.strptime(f.stem, "plan-%Y%m%d-%H%M%S-%f")
+        except (OSError, ValueError):  # damaged too: the one before it
+            continue
+    return None
 
 
 def back_to(folder: Path, plan: BookPlan) -> None:
@@ -72,6 +83,4 @@ def _read(folder: Path) -> list[dict]:
 
 
 def _write(folder: Path, entries: list[dict]) -> None:
-    tmp = folder / f"{INDEX}.tmp"
-    tmp.write_text(json.dumps(entries, indent=1, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(folder / INDEX)
+    write_json(folder / INDEX, entries)

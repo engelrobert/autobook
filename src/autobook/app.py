@@ -20,6 +20,8 @@ import webbrowser
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
+from autobook.files import write_json
+
 PORT = 8765  # the usual address; another free port when it is taken
 TEXTS = {
     "de": {"open": "autobook öffnen", "check": "Nach Updates suchen", "quit": "Beenden",
@@ -51,7 +53,7 @@ def address(d: Path, preferred: int = PORT) -> tuple[int, str]:
         data = {}
     token = data.get("token") or secrets.token_urlsafe(18)
     port = free_port(int(data.get("port") or preferred))
-    f.write_text(json.dumps({"port": port, "token": token}), encoding="utf-8")
+    write_json(f, {"port": port, "token": token})
     return port, token
 
 
@@ -167,7 +169,7 @@ def main(argv: list[str] | None = None) -> None:
             break
         time.sleep(0.05)
     log.info("autobook %s at %s (log: %s)", updater.status()["current"], url.split("/?")[0], logs)
-    (d / "instance.json").write_text(json.dumps({"pid": os.getpid(), "url": url}), encoding="utf-8")
+    write_json(d / "instance.json", {"pid": os.getpid(), "url": url})
     try:
         webbrowser.open(url)
         tray(url, server, updater)

@@ -18,6 +18,7 @@ from pypdf import PdfReader, PdfWriter
 from autobook.export.fotobuch import PROJECT, Fotobuch
 from autobook.export.profile import Profile, load_profile
 from autobook.export.shrink import TooLarge, fit
+from autobook.files import write_json
 from autobook.plan.models import BookPlan, CoverSize
 from autobook.settings import Work, no_window
 
@@ -265,5 +266,5 @@ def release(work: Work, profile: Profile | str | None = None, fb: Fotobuch | Non
                     cover_size=plan.book.cover_size if plan else None, too_large=too_large)
     rep.files.extend(uploads)
     # the browser app's Print step shows this result until the book changes again
-    (work.root / RELEASE_FILE).write_text(json.dumps(rep.as_dict(), indent=1, ensure_ascii=False), encoding="utf-8")
+    write_json(work.root / RELEASE_FILE, rep.as_dict())
     return rep

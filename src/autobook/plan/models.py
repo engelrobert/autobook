@@ -13,6 +13,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from autobook.files import write_text
+
 
 class Scores(BaseModel):
     local: float | None = None
@@ -174,7 +176,7 @@ class BookPlan(BaseModel):
             history.mkdir(parents=True, exist_ok=True)
             stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
             shutil.copy2(path, history / f"plan-{stamp}.json")
-        path.write_text(self.model_dump_json(by_alias=True, indent=2), encoding="utf-8")
+        write_text(path, self.model_dump_json(by_alias=True, indent=2))
 
     @classmethod
     def load(cls, path: Path) -> BookPlan:

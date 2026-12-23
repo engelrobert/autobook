@@ -55,7 +55,7 @@ class Catalog:
         self.path = path
         self.db = sqlite3.connect(str(path), check_same_thread=False)
         self.db.row_factory = sqlite3.Row
-        self.lock = threading.Lock()  # AI calls record costs from worker threads
+        self.lock = threading.Lock()  # AI calls store answers and costs from worker threads
         self.db.executescript(SCHEMA)
         cols = {r["name"] for r in self.db.execute("PRAGMA table_info(cost_ledger)")}
         for col, decl in (("reasoning_tokens", "INTEGER DEFAULT 0"), ("seconds", "REAL")):
@@ -80,8 +80,10 @@ class Catalog:
         self.db.execute(f"INSERT INTO photos({cols},active) VALUES({q},1) "
                         f"ON CONFLICT(id) DO UPDATE SET {upd}, active=1", list(r.values()))
 
-    def deactivate_all(self) -> None:
-        self.db.execute("UPDATE photos SET active=0")
+    def deactivate_others(self, ids: Iterable[str]) -> None:
+        """Photos that are not among ids any more (deleted or moved away) no longer count."""
+        gone = {r["id"] for r in self.db.execute("SELECT id FROM photos WHERE active=1")} - set(ids)
+        self.db.executemany("UPDATE photos SET active=0 WHERE id=?", [(i,) for i in gone])
 
     def photos(self, active_only: bool = True) -> list[sqlite3.Row]:
         q = "SELECT * FROM photos" + (" WHERE active=1" if active_only else "") + " ORDER BY taken, path"
@@ -133,8 +135,9 @@ class Catalog:
         return json.loads(row["json"]) if row else None
 
     def ai_put(self, key: str, photo_id: str | None, kind: str, value: dict) -> None:
-        self.db.execute("INSERT OR REPLACE INTO ai_results(key,photo_id,kind,json,created) VALUES(?,?,?,?,?)",
-                        (key, photo_id, kind, json.dumps(value, ensure_ascii=False), time.time()))
+        with self.lock:
+            self.db.execute("INSERT OR REPLACE INTO ai_results(key,photo_id,kind,json,created) VALUES(?,?,?,?,?)",
+                            (key, photo_id, kind, json.dumps(value, ensure_ascii=False), time.time()))
 
     def ai_latest(self, kind: str) -> dict[str, dict]:
         """Most recent AI result of a kind per photo."""
@@ -176,4 +179,5 @@ class Catalog:
         self.db.execute("INSERT OR REPLACE INTO kv(key,value) VALUES(?,?)", (key, json.dumps(value)))
 
     def commit(self) -> None:
-        self.db.commit()
+        with self.lock:
+            self.db.commit()

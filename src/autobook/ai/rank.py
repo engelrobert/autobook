@@ -182,16 +182,14 @@ def rank_chapters(ai: AIClient, work: Work, jobs: list[dict], *, priorities: lis
                                   image_tokens=img_tokens))
             meta[cid] = (ch["id"], i)
 
-    results = ai.run(reqs, batch=batch, progress=progress) if reqs else {}
-    for cid, res in results.items():
-        ch_id, i = meta[cid]
+    def keep(res) -> None:
+        ch_id, i = meta[res.custom_id]
         ids, cands, k_i, key = parts_of[ch_id][i]
-        if res.error or not res.data:
-            continue
         clean = enforce_mix(validate(res.data, ids, cands, k_i), cands, k_place.get((ch_id, i), 0))
         cat.ai_put(key, None, "rank", clean)
         done[(ch_id, i)] = clean
-    cat.commit()
+
+    ai.run(reqs, batch=batch, progress=progress, keep=keep)
 
     out: dict[str, dict] = {}
     for ch_id, parts in parts_of.items():

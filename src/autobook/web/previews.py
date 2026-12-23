@@ -129,7 +129,7 @@ def render_pages(work: Work) -> list[dict]:
 
 def siblings(work: Work, pid: str) -> list[dict]:
     """Other shots of the same moment (duplicate group or marked as nearly the same by the AI)."""
-    from autobook.brief.models import Brief
+    from autobook.brief.models import Brief, read_brief
     from autobook.pipeline.select import merge_similar
 
     cat = Catalog(work.catalog)
@@ -139,7 +139,7 @@ def siblings(work: Work, pid: str) -> list[dict]:
         roots = cat.kv_get("roots", [])
     finally:
         cat.close()
-    brief = Brief.model_validate_json(work.brief.read_text(encoding="utf-8")) if work.brief.exists() else Brief()
+    brief = read_brief(work.brief) or Brief()
     markers = brief.favourite_markers if brief.favourites_mode != "ignore" else []
     for p in rows:
         p["ai"] = ai.get(p["id"])

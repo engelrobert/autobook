@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -69,3 +71,14 @@ class Question(BaseModel):
     default: str | list[str] | int | bool | None = None
     maps_to: str  # Brief field name, or "main_event_ids" etc.
     why: str = ""
+
+
+def read_brief(path: Path) -> Brief | None:
+    """The wishes of a book; None when there are none, or when the file is damaged (they are asked again)."""
+    try:
+        return Brief.model_validate_json(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except ValueError as e:
+        logging.getLogger("autobook.brief").warning("cannot read %s: %s", path, e)
+        return None
