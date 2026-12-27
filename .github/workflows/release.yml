@@ -118,7 +118,9 @@ jobs:
           # the latest published release, so the installed apps get a small delta update (release builds only:
           # a test build may carry a version that is released already, and vpk refuses to pack that again)
           if ("${{ github.ref_type }}" -eq "tag") {
-            vpk download github --repoUrl "https://github.com/${{ github.repository }}" --token $env:GH_TOKEN --outputDir releases
+            # (gh without a tag means the latest published one. "vpk download" also takes drafts, and a delta
+            # from a version nobody has makes every installed app download the full package)
+            gh release download --repo "${{ github.repository }}" --pattern "*-full.nupkg" --dir releases
             if ($LASTEXITCODE) { Write-Host "no earlier release to build a delta from" }
           }
           # win-x64: Python and fotobuch.exe are 64-bit (vpk would assume x86)
