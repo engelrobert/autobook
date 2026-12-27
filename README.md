@@ -28,6 +28,10 @@ You can close autobook at any time, also while it works: what it has found out a
 AI answer it already has is kept, and when you start that step again only the rest is done. If a book's file
 is ever damaged, autobook offers its last good version and keeps the damaged file next to it.
 
+If you moved or renamed the folder with your photos, autobook asks where they are now and recognises them by
+their content. A book that is open in two windows is never overwritten without asking. Photos autobook could
+not look at (only in the cloud, damaged) are listed in step 2, with the reason.
+
 ## Install on Linux (or Windows from source)
 
 1. Python 3.12+ and [uv](https://docs.astral.sh/uv/).

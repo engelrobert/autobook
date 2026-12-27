@@ -80,6 +80,9 @@ class Catalog:
         self.db.execute(f"INSERT INTO photos({cols},active) VALUES({q},1) "
                         f"ON CONFLICT(id) DO UPDATE SET {upd}, active=1", list(r.values()))
 
+    def move_photo(self, pid: str, path: str, mtime: float) -> None:
+        self.db.execute("UPDATE photos SET path=?, mtime=? WHERE id=?", (path, mtime, pid))
+
     def deactivate_others(self, ids: Iterable[str]) -> None:
         """Photos that are not among ids any more (deleted or moved away) no longer count."""
         gone = {r["id"] for r in self.db.execute("SELECT id FROM photos WHERE active=1")} - set(ids)

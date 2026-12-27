@@ -105,7 +105,7 @@ async function render(path) {
       return;
     }
     const name = el("input", { type: "text", value: selected.label, maxlength: "80", "aria-label": t("new.bookName") });
-    const go = el("button", { class: "btn primary big", onclick: () => create(name.value.trim() || selected.label) },
+    const go = el("button", { class: "btn primary big", onclick: () => { go.disabled = true; create(name.value.trim() || selected.label); } },
       t("new.go"), icon("next", 22));
     name.addEventListener("keydown", e => { if (e.key === "Enter") go.click(); });
     bar.replaceChildren(el("div", { class: "action-bar" },

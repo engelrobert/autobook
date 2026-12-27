@@ -5,7 +5,6 @@ import { api, bookApi, bookUrl } from "../api.js";
 import { chapterStep, countSlider } from "../count.js";
 import { el, icon, popup, show } from "../dom.js";
 import { dateRange, shortDay, t, weekday } from "../i18n.js";
-import { onLeave } from "../main.js";
 import { historyButtons } from "../history.js";
 import * as P from "../plan.js";
 import { titlesDialog } from "../titles.js";
@@ -25,13 +24,13 @@ export async function selection(B) {
     return;
   }
   P.attach(B, () => draw(B));
-  onLeave(P.flush);
   statusEl = el("span", { class: "save-status" });
   if (unsubscribe) unsubscribe();
   unsubscribe = P.onStatus(s => {
     statusEl.replaceChildren(...(s === "saved" ? [icon("check", 18, { width: 2.4 }), t("save.saved")]
       : s === "error" ? [icon("warn", 18), t("save.error"), el("button", { class: "link", onclick: () => P.save() }, t("save.retry"))]
-        : [el("span", { class: "spinner small" }), t("save.saving")]));
+        : s === "conflict" ? [icon("warn", 18), t("save.conflict")]
+          : [el("span", { class: "spinner small" }), t("save.saving")]));
     statusEl.className = "save-status " + s;
   });
   pageOf = {};

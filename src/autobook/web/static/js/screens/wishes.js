@@ -2,6 +2,7 @@
 // further settings folded away, and the start of the AI run with its cost and time.
 
 import { keyDialog } from "../appinfo.js";
+import { findFolder } from "../folders.js";
 import { G, api, bookApi, bookUrl, profileOf, runJob, thumbUrl } from "../api.js";
 import { el, icon, show, toast } from "../dom.js";
 import { dateRange, getLang, num, shortDay, t } from "../i18n.js";
@@ -39,16 +40,55 @@ function unfinishedScan(B) {
       location.hash = bookUrl(B.name, "making");
     } catch (e) {
       btn.disabled = false;
-      toast(e.data?.folder ? t("wishes.folderGone", { folder: e.data.folder }) : t("err.short", { msg: e.message }), { ms: 12000 });
+      if (e.data?.folder) folderGone(B, e.data.folder);
+      else toast(t("err.short", { msg: e.message }), { ms: 12000 });
     }
   } }, t("wishes.scanOn"));
   show(el("div", { class: "page" }, el("h1", {}, t("wishes.notScanned")), el("p", { class: "lead" }, t("wishes.scanKept")), el("div", { class: "row" }, btn)));
+}
+
+function folderGone(B, folder) {
+  show(el("div", { class: "page narrow" }, el("h1", {}, t("missing.folder")),
+    el("p", { class: "lead" }, t("missing.folderLead", { folder })),
+    el("div", { class: "row" },
+      el("button", { class: "btn primary", onclick: async () => { if (await findFolder(B.name, folder)) lookAgain(B); } },
+        icon("folder", 20, { width: 1.8 }), t("missing.find")),
+      el("button", { class: "btn ghost", onclick: () => lookAgain(B) }, t("save.retry")))));
+}
+
+async function lookAgain(B) {
+  try {
+    await api("POST", bookApi(B.name, "scan"), { again: true });
+    location.hash = bookUrl(B.name, "making");
+  } catch (e) {
+    if (e.data?.folder) folderGone(B, e.data.folder);
+    else toast(t("err.short", { msg: e.message }), { ms: 12000 });
+  }
+}
+
+// Photos the scan left out, and why: a photo that is missing in the book should not be a riddle
+function skippedNote(B) {
+  const list = B.skipped || [];
+  if (!list.length) return null;
+  const n = list.reduce((sum, s) => sum + s.n, 0);
+  return el("section", { class: "card note skipped" },
+    el("strong", {}, t("skipped.title", { n, nf: num(n) })),
+    list.map(s => el("div", { class: "col" }, el("span", {}, t(`skipped.${s.why}`, { n: s.n, nf: num(s.n) })),
+      el("details", {}, el("summary", {}, t("skipped.which")),
+        el("p", { class: "small" }, s.files.join(", "), s.n > s.files.length ? ` ${t("skipped.more", { n: s.n - s.files.length })}` : "")))),
+    B.plan ? null : el("div", { class: "row" }, el("button", { class: "btn small ghost", onclick: () => lookAgain(B) }, t("skipped.again"))));
 }
 
 export async function wishes(B) {
   if (!B.summary) {
     if (B.job) location.hash = bookUrl(B.name, "making");
     else unfinishedScan(B);
+    return;
+  }
+  if (!B.summary.photos) {
+    show(el("div", { class: "page narrow" }, el("h1", {}, t("skipped.nothing")), skippedNote(B),
+      el("div", { class: "row" }, (B.skipped || []).length ? null : el("button", { class: "btn ghost", onclick: () => lookAgain(B) }, t("skipped.again")),
+        el("a", { class: "btn ghost", href: "#/new" }, t("books.new")))));
     return;
   }
   const meta = B.questions_meta || {};
@@ -289,7 +329,7 @@ function render(B) {
     const scrollY = window.scrollY;
     show(el("div", { class: "page narrow" },
       el("div", { class: "page-head" }, el("h1", {}, t("wishes.title")), el("p", { class: "lead" }, t("wishes.lead"))),
-      found(), favourites(), formats(), thickness(),
+      found(), skippedNote(B), favourites(), formats(), thickness(),
       rest.map(question), more(), ready));
     window.scrollTo(0, scrollY);
   }

@@ -8,6 +8,7 @@
 
 import { G, api, bookApi, bookUrl, loadBook, poll, profileOf, runJob, thumbUrl } from "../api.js";
 import { countSlider } from "../count.js";
+import { findFolder } from "../folders.js";
 import { el, icon, progressBar, show, toast } from "../dom.js";
 import { historyButtons } from "../history.js";
 import { t } from "../i18n.js";
@@ -43,6 +44,10 @@ export async function layout(B, { fresh = false, quiet = null } = {}) {
     return false;
   }
   B.job = null;
+  if (!r.ok && r.missing) {
+    photosGone(B, r);
+    return false;
+  }
   if (!r.ok && r.conflict) {
     show(el("div", { class: "page narrow" }, el("h1", {}, t("book.conflict")),
       el("p", { class: "lead" }, t("book.conflictLead")),
@@ -58,11 +63,37 @@ export async function layout(B, { fresh = false, quiet = null } = {}) {
   B.release = null;
   if (r.filled) {  // the book was too short: photos were added instead of blank pages
     const st = await loadBook(B.name);
-    Object.assign(B, { plan: st.plan, capacity: st.capacity, least: st.least, fit_points: st.fit_points,
-      pages_estimate: st.pages_estimate });
+    if (P.status !== "saved") return true;  // changed again meanwhile: the next layout fills the book anew
+    Object.assign(B, { plan: st.plan, version: st.version, capacity: st.capacity, least: st.least,
+      fit_points: st.fit_points, pages_estimate: st.pages_estimate });
     toast(t("count.filled", { n: r.filled }));
   }
   return true;
+}
+
+// The layout needs photos that are not where they were: nothing was changed, and there is a way on
+function photosGone(B, r) {
+  const n = r.missing.length;
+  const find = el("button", { class: "btn primary", onclick: async () => {
+    const found = await findFolder(B.name, r.folder || B.info.folder);
+    if (!found) return;
+    toast(t("move.found", { n: found.found }));
+    P.reload();
+  } }, icon("folder", 20, { width: 1.8 }), t("missing.find"));
+  const without = !r.folder && 2 * n < P.photoCount(B.plan) ? el("button", { class: "btn ghost", onclick: async () => {
+    P.attach(B);  // no layout by itself: the screen is drawn anew
+    P.change(t("missing.out", { n }), pl => P.leaveOut(pl, B, r.missing), { quiet: true });
+    if (await P.flush()) window.dispatchEvent(new HashChangeEvent("hashchange"));
+  } }, t("missing.without", { n })) : null;
+  show(el("div", { class: "page narrow" },
+    el("h1", {}, r.folder ? t("missing.folder") : t("missing.title", { n })),
+    el("p", { class: "lead" }, r.folder ? t("missing.folderLead", { folder: r.folder }) : t("missing.lead")),
+    r.folder ? null : el("div", { class: "strip" }, r.missing.slice(0, 12).map(id =>
+      el("img", { class: "gone-photo", src: thumbUrl(B.name, id), alt: "" }))),
+    el("div", { class: "row" }, find,
+      el("button", { class: "btn ghost", onclick: () => window.dispatchEvent(new HashChangeEvent("hashchange")) }, t("save.retry")),
+      without, el("a", { class: "btn ghost", href: bookUrl(B.name, "selection") }, t("book.backToSelection"))),
+    el("details", {}, el("summary", {}, t("print.details")), el("pre", {}, r.error))));
 }
 
 let keyHandler = null;
@@ -76,7 +107,7 @@ export async function bookStep(B) {
     return;
   }
   P.attach(B, () => { refreshDesign(B); scheduleRelayout(B); });
-  await P.flush();
+  if (!(await P.flush())) return;
   const fresh = sessionStorage.getItem(`fresh:${B.name}`);
   sessionStorage.removeItem(`fresh:${B.name}`);
   if (fresh || !B.exported || B.layout_outdated || (B.job && B.job.kind === "export")) {
@@ -97,7 +128,7 @@ function scheduleRelayout(B) {
   document.querySelector(".spread-stage")?.classList.add("busy");
   const stillHere = () => mine === relayouts && location.hash.endsWith("/book");
   relayoutTimer = setTimeout(async () => {
-    await P.flush();
+    if (!(await P.flush())) return;
     if (!location.hash.endsWith("/book")) return;
     if (!(await layout(B, { quiet: document.getElementById("relayout-holder") }))) return;
     if (!stillHere()) return;  // another change came meanwhile: its own layout is on the way

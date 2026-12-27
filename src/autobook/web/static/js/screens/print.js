@@ -16,7 +16,7 @@ export async function printStep(B) {
     return;
   }
   P.attach(B);
-  await P.flush();
+  if (!(await P.flush())) return;
   if (!B.exported || B.layout_outdated || (B.job && B.job.kind === "export")) {
     if (!(await layout(B))) return;
   }

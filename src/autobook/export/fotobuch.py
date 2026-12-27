@@ -28,6 +28,7 @@ import stat
 import subprocess
 import threading
 import unicodedata
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
 from importlib import resources
@@ -75,6 +76,13 @@ ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 class FotobuchError(RuntimeError):
     pass
+
+
+class PhotosMissing(FotobuchError):
+    """Photos of the book are not where they were. Raised before anything in the project is changed."""
+    def __init__(self, ids: list[str]):
+        super().__init__(f"{len(ids)} photos are not where they were")
+        self.ids = ids
 
 
 class ExportConflict(RuntimeError):
@@ -156,19 +164,61 @@ class Made:
         except (OSError, ValueError):
             self.old = {}
         self.keys: dict[str, str] = {}
+        self.stamps: dict[str, list] = {}
         self.changed: set[str] = set()
 
-    def make(self, names: list[str], files: list[Path], what: list, fn) -> None:
-        """Call fn() unless these files (known as names) were already made from `what`."""
+    def stamp(self, path: str | Path) -> list:
+        """What tells whether an original is still the same. While it is out of reach (the drive is not
+        connected), it counts as unchanged: images made from it before are still good."""
+        try:
+            now = _stamp(path)
+        except FileNotFoundError:
+            now = self.old.get(STAMPS, {}).get(str(path))
+            if now is None:
+                raise
+        self.stamps[str(path)] = now
+        return now
+
+    def make(self, names: list[str], files: list[Path], what: list, fn, src: str | Path | None = None) -> None:
+        """Call fn() unless these files (known as names) were already made from `what`. src: the original."""
         key = hashlib.sha1(json.dumps([self.VERSION, what], default=str).encode()).hexdigest()
         if any({**self.old, **self.keys}.get(n) != key for n in names) or not all(f.exists() for f in files):
+            if src is not None:
+                os.stat(src)  # out of reach: FileNotFoundError, and the image made before is still known
+            known = [n for n in names if n in self.old]
+            if known:  # should the layout fail now, they are made again
+                for n in known:
+                    del self.old[n]
+                write_json(self.path, self.old)
             fn()
             self.changed.update(names)
         self.keys.update(dict.fromkeys(names, key))
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        write_json(self.path, self.keys)
+        write_json(self.path, {**self.keys, STAMPS: self.stamps})
+
+
+STAMPS = "originals"  # in made.json, next to the names of the images
+
+
+def missing_originals(photos: Iterable[PlanPhoto]) -> list[str]:
+    return [p.id for p in photos if not os.path.isfile(p.path)]
+
+
+def _need_all(plan: BookPlan, work: Work) -> None:
+    """A layout from scratch throws the old one away and takes every photo from its original."""
+    gone = missing_originals(plan.all_photos())
+    cat = Catalog(work.catalog)
+    try:
+        for pid in [plan.book.cover_photo, *(ch.divider.photo for ch in plan.chapters if ch.divider.style == "hero")]:
+            row = cat.photo(pid) if pid and pid not in gone else None
+            if row and not os.path.isfile(row["path"]):
+                gone.append(pid)
+    finally:
+        cat.close()
+    if gone:
+        raise PhotosMissing(gone)
 
 
 def _stamp(path: str | Path) -> list:
@@ -256,8 +306,8 @@ def stage_cover(plan: BookPlan, work: Work, cat: Catalog, cfg: dict, dpi: float,
             hero_crop(row["path"], tmp, size, crop, focus, COVER_SCRIM, top=True)
         os.replace(tmp, dst)  # also breaks a hard link to an original instead of writing through it
 
-    made.make([COVER_GROUP], [dst], [_stamp(row["path"]), size, crop, focus, COVER_SCRIM, name,
-                                     *([WRAP_FOOT, WRAP_SPINE, spine] if wrap else [])], make)
+    made.make([COVER_GROUP], [dst], [made.stamp(row["path"]), size, crop, focus, COVER_SCRIM, name,
+                                     *([WRAP_FOOT, WRAP_SPINE, spine] if wrap else [])], make, src=row["path"])
     return {"plan_id": pid, "fid": f"{COVER_GROUP}/{name}"}
 
 
@@ -393,6 +443,7 @@ def render_generated(plan: BookPlan, work: Work, profile: Profile, cat: Catalog,
                             "subtitle": plan.book.subtitle,
                             "date": format_range(_date(plan.book.date_from), _date(plan.book.date_to),
                                                  plan.book.language)}
+    missing: list[str] = []
     spread_w = round((2 * profile.page_width_mm + 2 * profile.bleed_mm) / 25.4 * profile.dpi)
     for ch in plan.chapters:
         for p in ch.photos:
@@ -401,9 +452,12 @@ def render_generated(plan: BookPlan, work: Work, profile: Profile, cat: Catalog,
             left, right = f"ab_pano_{p.id}_l.jpg", f"ab_pano_{p.id}_r.jpg"
             halves, crop, at = [work.render / left, work.render / right], plan.book.crops.get(p.id), focus.get(p.id)
             try:
-                made.make([left, right], halves, ["spread", _stamp(p.path), px, spread_w, crop, at],
+                made.make([left, right], halves, ["spread", made.stamp(p.path), px, spread_w, crop, at],
                           lambda p=p, halves=halves, crop=crop, at=at:
-                          spread_halves(p.path, *halves, px, spread_w, crop, at))
+                          spread_halves(p.path, *halves, px, spread_w, crop, at), src=p.path)
+            except FileNotFoundError:
+                missing.append(p.id)
+                continue
             except Exception:  # a broken file must not stop the export: the photo is left out
                 log.warning("left out of the book, cannot be read: %s", p.path, exc_info=True)
                 continue
@@ -421,11 +475,15 @@ def render_generated(plan: BookPlan, work: Work, profile: Profile, cat: Catalog,
             if style == "hero" and ch.divider.photo and cat.photo(ch.divider.photo):
                 src = cat.photo(ch.divider.photo)["path"]
                 crop, at = plan.book.crops.get(ch.divider.photo), focus.get(ch.divider.photo)
-                made.make([name], [dst], ["hero", _stamp(src), px, crop, at, OPENER_SHADE],
-                          lambda src=src, dst=dst, crop=crop, at=at: hero_crop(src, dst, px, crop, at, OPENER_SHADE))
+                made.make([name], [dst], ["hero", made.stamp(src), px, crop, at, OPENER_SHADE],
+                          lambda src=src, dst=dst, crop=crop, at=at: hero_crop(src, dst, px, crop, at, OPENER_SHADE),
+                          src=src)
             else:
                 style = "plain"
                 _plain(made, name, dst, px, paper)
+        except FileNotFoundError:
+            missing.append(ch.divider.photo)
+            continue
         except Exception:  # a broken hero file must not stop the export
             log.warning("plain chapter page %r, its photo cannot be read", ch.title, exc_info=True)
             style = "plain"
@@ -434,6 +492,8 @@ def render_generated(plan: BookPlan, work: Work, profile: Profile, cat: Catalog,
         gen.dividers.append((groups[ch.id], name))
         gen.info[name] = {"kind": "divider", "style": style, "title": ch.title, "subtitle": ch.subtitle,
                           "date": format_range(_date(ch.date_from), _date(ch.date_to), plan.book.language)}
+    if missing:
+        raise PhotosMissing(missing)
     return gen
 
 
@@ -556,6 +616,7 @@ def export(plan: BookPlan, work: Work, profile: Profile | str | None = None, *, 
         if not before or before == profile.name or _same_pages(before, profile):
             return _update(plan, work, profile, fb, project_dir, progress, guides)
         note = f"new format ({before} -> {profile.name}): laid out from scratch"  # nothing of the old pages fits
+    _need_all(plan, work)
     if project_dir.exists():
         if not (project_dir / f"{PROJECT}.yaml").exists():
             raise ExportConflict(f"{project_dir} exists but is not an autobook/Fotobuch project; not deleting it")
@@ -722,8 +783,11 @@ def _finish(plan, work, profile, fb, project_dir, data, gen, cat, made, warnings
                        for f in g["files"]), None)
         made.changed.discard(COVER_GROUP)
         if staged:
-            stage_cover(plan, work, cat, cover_config(profile, plan), profile.dpi, len(res.pages) + res.blanks, made,
-                        staged.name)
+            try:
+                stage_cover(plan, work, cat, cover_config(profile, plan), profile.dpi, len(res.pages) + res.blanks,
+                            made, staged.name)
+            except FileNotFoundError as e:
+                raise PhotosMissing([plan.book.cover_photo]) from e
         if COVER_GROUP in made.changed:
             save_state(project_dir, data)
             add_files(fb, project_dir, [staged], "--update")
@@ -895,6 +959,7 @@ def _update(plan, work, profile, fb, project_dir, progress, guides: bool | None 
         # nothing to keep and a lot to change: a new layout is faster and better balanced
         if guides is None:
             guides = bool(read_state(project_dir)["config"].get("preview", {}).get("show_borders", False))
+        _need_all(plan, work)
         remove_project(project_dir)
         r = _fresh(plan, work, profile, fb, project_dir, progress, guides, laid_out="exactly")
         r.warnings.insert(0, f"{changes} photos changed and the layout had no manual edits: laid out from scratch")
@@ -922,9 +987,13 @@ def _update(plan, work, profile, fb, project_dir, progress, guides: bool | None 
     made = Made(work)
     try:
         renewed: list[Path] = []  # same file name, new content: Fotobuch re-reads it and keeps the layout
+        gone: list[str] = []  # originals that are needed now and are not there
         if old.get("cover"):
             staged = work.staging / old["cover"]["fid"]
-            stage_cover(plan, work, cat, cover_cfg, profile.dpi, inner_page_count(data), made, staged.name)
+            try:
+                stage_cover(plan, work, cat, cover_cfg, profile.dpi, inner_page_count(data), made, staged.name)
+            except FileNotFoundError:
+                gone.append(plan.book.cover_photo)
             if COVER_GROUP in made.changed:
                 renewed.append(staged)
             if cover_changed:
@@ -946,12 +1015,20 @@ def _update(plan, work, profile, fb, project_dir, progress, guides: bool | None 
                 if p.id in photos:
                     photos[p.id]["weight"] = p.weight
                     continue
+                if not os.path.isfile(p.path):
+                    gone.append(p.id)
+                    continue
                 name = staged_name(p, used)
                 link_or_copy(Path(p.path), work.staging / g / name)
                 photos[p.id] = {"fid": f"{g}/{name}", "group": g, "file": name, "chapter": ch.id,
                                 "weight": p.weight}
                 added.append(work.staging / g / name)
-        gen = render_generated(plan, work, profile, cat, groups, made)
+        try:
+            gen = render_generated(plan, work, profile, cat, groups, made)
+        except PhotosMissing as e:
+            gone += e.ids
+        if gone:  # nothing in the project has changed yet
+            raise PhotosMissing(list(dict.fromkeys(gone)))
         if added or renewed:
             save_state(project_dir, data)
             add_files(fb, project_dir, added, "--allow-duplicates")

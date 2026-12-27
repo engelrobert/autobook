@@ -33,7 +33,7 @@ export function countSlider(B, { onPreview = () => {}, onApply = () => {} } = {}
 
   let timer = null, seq = 0;
   const ask = async target => {
-    await P.flush();  // the server works from the saved plan
+    if (!(await P.flush())) return null;  // the server works from the saved plan
     return api("POST", bookApi(B.name, "resize"), { target });
   };
   input.addEventListener("input", () => {
@@ -63,6 +63,7 @@ export function countSlider(B, { onPreview = () => {}, onApply = () => {} } = {}
     value.textContent = num(target);
     if (target === current) { onPreview(null); describe(current, B.pages_estimate || 0); return; }
     const r = await ask(target);
+    if (!r) return;
     describe(r.count, r.pages);
     B.pages_estimate = r.pages;
     P.change(t("count.done", { n: r.count }), pl => { pl.chapters = r.plan.chapters; });
@@ -80,7 +81,7 @@ export function countSlider(B, { onPreview = () => {}, onApply = () => {} } = {}
 
 // − / + for one chapter
 export async function chapterStep(B, cid, delta) {
-  await P.flush();
+  if (!(await P.flush())) return;
   const r = await api("POST", bookApi(B.name, "resize"), { chapter: cid, delta });
   if (!r.added.length && !r.removed.length) return;
   B.pages_estimate = r.pages;

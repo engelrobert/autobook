@@ -595,3 +595,11 @@ button.lb-sib:hover { border-color: #fff; }
 .cover-pop .check-row { align-items: flex-start; padding: 6px 4px; }
 .tight-col { gap: 6px; padding: 4px; }
 .sel-head > .col { flex: 1 1 420px; min-width: 0; }
+
+/* photos that are not where they were, photos left out */
+.folder-rows { display: flex; flex-direction: column; gap: 4px; max-height: 44vh; overflow: auto; }
+.folder-row { display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 0 12px; border: 1px solid var(--line);
+  border-radius: 12px; background: var(--white); color: var(--ink); font: 500 16px var(--sans); text-align: left; cursor: pointer; }
+.folder-row:hover { border-color: var(--line-strong); }
+.gone-photo { width: 132px; height: 96px; object-fit: cover; border-radius: 10px; filter: grayscale(.8); opacity: .75; }
+.skipped { display: flex; flex-direction: column; gap: 10px; }

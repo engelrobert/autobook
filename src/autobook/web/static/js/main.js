@@ -15,6 +15,7 @@ import { bookStep } from "./screens/book.js";
 import { printStep } from "./screens/print.js";
 import { gold } from "./screens/gold.js";
 import { damaged } from "./screens/damaged.js";
+import * as P from "./plan.js";
 import { closeLightbox } from "./screens/lightbox.js";
 
 const STEPS = ["photos", "wishes", "selection", "book", "print"];
@@ -33,6 +34,7 @@ async function route() {
     beforeLeave.delete(fn);
     try { await fn(); } catch (e) { console.error(e); }
   }
+  await P.flush({ leaving: true });  // the next screen loads the book from the server
   closePopups();
   closeLightbox();
   const parts = location.hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);

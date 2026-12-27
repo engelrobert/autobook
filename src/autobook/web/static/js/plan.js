@@ -1,8 +1,10 @@
 // Changes to the book plan. Every change can be undone and redone, and is saved by itself shortly
 // after. Undo also reaches the changes made before the page was opened: the server keeps those.
+// Every save says which version of the book it is based on (B.version). When the book was changed in
+// another window meanwhile, nothing is overwritten: you are asked which version counts.
 
 import { api, bookApi } from "./api.js";
-import { toast } from "./dom.js";
+import { el, toast } from "./dom.js";
 import { t } from "./i18n.js";
 
 let B = null;
@@ -10,27 +12,41 @@ let undo = [];  // { label, json }: the plan before the change called label
 let redo = [];  // { label, json }: the plan after it
 let older = [];  // { id, label }: from before the page was opened, newest first
 let timer = null;
-let saving = null;
+let queue = Promise.resolve();  // one save at a time: each is based on the one before
+let problem = "";  // why the last save failed
+let asking = null;  // the open question about a change that is not saved
+let forget = false;  // the book is loaded anew: Undo starts from what the server has
 let note = { label: "", undo: false };  // what the next save is about
 let rerender = () => {};
 const listeners = new Set();
 const historyListeners = new Set();
-export let status = "saved";  // saved | pending | saving | error
+export let status = "saved";  // saved | pending | saving | error | conflict
 
 export function attach(book, onChange) {
-  if (!B || B.name !== book.name) {
-    undo = [];
-    redo = [];
-    older = [];
-    const name = book.name;
-    api("GET", bookApi(name, "history")).then(r => {
-      if (B && B.name === name && !undo.length) older = r.steps;
-      tellHistory();
-    }).catch(() => { /* without it Undo covers this visit */ });
-  }
+  const other = !B || B.name !== book.name || forget;
   B = book;
+  if (other) loadHistory();
   rerender = onChange || (() => {});
   tellHistory();
+}
+
+function loadHistory() {
+  forget = false;
+  undo = [];
+  redo = [];
+  older = [];
+  const name = B.name;
+  api("GET", bookApi(name, "history")).then(r => {
+    if (B && B.name === name && !undo.length) older = r.steps;
+    tellHistory();
+  }).catch(() => { /* without it Undo covers this visit */ });
+}
+
+// Load the book anew from the server and draw the screen again
+export function reload() {
+  if (forget) return;  // on its way
+  forget = true;
+  window.dispatchEvent(new HashChangeEvent("hashchange"));
 }
 
 export function onStatus(fn) {
@@ -112,35 +128,106 @@ function scheduleSave(what) {
   timer = setTimeout(save, 400);
 }
 
-export async function flush() {
-  if (timer) {
-    clearTimeout(timer);
-    timer = null;
-    await save();
-  } else if (saving) {
-    await saving.catch(() => {});
+// Everything saved? Waits for a save under way and tries a failed one again. When that does not work you
+// decide; false: go on without the change, and the screen is drawn again from what is saved.
+// leaving: another screen comes next, and it loads the book anyway.
+export async function flush({ leaving = false } = {}) {
+  if (timer || status === "error") await save();
+  else await queue;
+  if (status !== "error" && status !== "conflict") return true;
+  const ok = await settle();
+  if (!ok) {
+    if (leaving) forget = true;
+    else reload();
+  }
+  return ok;
+}
+
+export function save({ force = false } = {}) {
+  clearTimeout(timer);
+  timer = null;
+  const book = B;
+  queue = queue.then(() => send(book, force));
+  return queue;
+}
+
+async function send(book, force) {
+  if (status === "conflict" && !force) return;  // you are being asked
+  const what = note;
+  setStatus("saving");
+  const q = new URLSearchParams(what.undo ? { undo: "1" } : { label: what.label });
+  if (book.version && !force) q.set("base", book.version);
+  try {
+    const r = await api("POST", bookApi(book.name, `plan?${q}`), book.plan);
+    book.version = r.version;
+    book.layout_outdated = true;
+    book.print_outdated = true;
+    book.release = null;
+    if (status === "saving") setStatus("saved");  // a change made meanwhile stays pending
+    if (force) loadHistory();  // Undo leads to the version this one took the place of
+  } catch (e) {
+    console.error(e);
+    problem = e.message;
+    if (e.data?.changed) {
+      clearTimeout(timer);
+      timer = null;
+      setStatus("conflict");
+      settle().then(ok => { if (!ok) reload(); });
+    } else {
+      setStatus("error");
+    }
   }
 }
 
-export async function save() {
-  clearTimeout(timer);
-  timer = null;
-  setStatus("saving");
-  const q = note.undo ? "undo=1" : `label=${encodeURIComponent(note.label)}`;
-  saving = api("POST", bookApi(B.name, `plan?${q}`), B.plan);
-  try {
-    await saving;
-    B.layout_outdated = true;
-    B.print_outdated = true;
-    B.release = null;
-    if (status === "saving") setStatus("saved");  // a change made meanwhile stays pending
-  } catch (e) {
-    console.error(e);
-    setStatus("error");
-  } finally {
-    saving = null;
-  }
+function settle() {
+  asking = asking || (async () => {
+    while (status === "error" || status === "conflict") {
+      const conflict = status === "conflict";
+      if (!(await ask(conflict))) {
+        setStatus("saved");
+        return false;
+      }
+      if (conflict) setStatus("pending");
+      await save({ force: conflict });
+    }
+    return true;
+  })().finally(() => { asking = null; });
+  return asking;
 }
+
+// true: keep this change (try again; in a conflict: this window's version counts)
+function ask(conflict) {
+  return new Promise(resolve => {
+    document.querySelector(".modal-back")?.remove();
+    const done = answer => { back.remove(); resolve(answer); };
+    const keep = el("button", { class: "btn primary", onclick: () => done(true) }, t(conflict ? "changed.mine" : "save.retry"));
+    const back = el("div", { class: "modal-back" },
+      el("div", { class: "modal card", role: "alertdialog", "aria-modal": "true", "aria-label": t(conflict ? "changed.title" : "unsaved.title") },
+        el("h2", {}, t(conflict ? "changed.title" : "unsaved.title")),
+        el("p", {}, t(conflict ? "changed.lead" : "unsaved.lead")),
+        conflict ? null : el("details", {}, el("summary", {}, t("print.details")), el("pre", {}, problem)),
+        el("div", { class: "row" }, keep,
+          el("button", { class: "btn ghost", onclick: () => done(false) }, t(conflict ? "changed.theirs" : "unsaved.discard")))));
+    document.body.append(back);
+    keep.focus();
+  });
+}
+
+// Back in this window: was the book changed in another one? Then this one follows.
+async function follow() {
+  if (document.hidden || !B || !B.version || status !== "saved" || forget) return;
+  if (!location.hash.startsWith(`#/b/${encodeURIComponent(B.name)}/`) || !/\/(selection|book|print)$/.test(location.hash)) return;
+  if (document.querySelector(".modal-back") || !document.getElementById("overlay").hidden) return;
+  const book = B, was = B.version;
+  try {
+    const now = await api("GET", bookApi(book.name, "version"));
+    if (now.busy || now.version === was || B !== book || B.version !== was || status !== "saved") return;
+    toast(t("changed.followed"), { ms: 6000 });
+    reload();
+  } catch { /* asked again next time */ }
+}
+document.addEventListener("visibilitychange", follow);
+window.addEventListener("focus", follow);
 
 // ── edits (pure functions on the plan) ───────────────────────────────────
 export const chapterOf = (plan, id) => plan.chapters.find(c => c.photos.some(p => p.id === id));
@@ -185,6 +272,26 @@ export function removePhoto(plan, id) {
   c.alternatives = [id, ...c.alternatives.filter(x => x !== id)];
   c.excluded = [...new Set([...(c.excluded || []), id])];  // the photo-count slider leaves it out from now on
   setCrop(plan, id, null);
+}
+
+// Photos whose files are gone leave the book; a cover or chapter photo among them is replaced
+export function leaveOut(plan, book, ids) {
+  const gone = new Set(ids);
+  const best = list => [...list].filter(p => !gone.has(p.id)).sort((a, b) => (b.scores?.final || 0) - (a.scores?.final || 0))[0];
+  for (const c of plan.chapters) {
+    if (gone.has(c.divider.photo)) {
+      const next = c.photos.length > 1 ? best(c.photos) : null;
+      if (next) setOpener(plan, book, next.id);  // (the old one comes back to the pages, and goes below)
+      else c.divider = { style: "plain", photo: null };
+    }
+    for (const p of [...c.photos]) if (gone.has(p.id)) removePhoto(plan, p.id);
+    c.alternatives = c.alternatives.filter(x => !gone.has(x));
+  }
+  if (gone.has(plan.book.cover_photo)) {
+    const next = (plan.book.cover_candidates || []).find(x => !gone.has(x)) || best(plan.chapters.flatMap(c => c.photos))?.id;
+    if (next) setCover(plan, book, next);
+  }
+  plan.book.cover_candidates = (plan.book.cover_candidates || []).filter(x => !gone.has(x));
 }
 
 // small | normal | big. A size chosen by hand counts more than the weight from the selection.

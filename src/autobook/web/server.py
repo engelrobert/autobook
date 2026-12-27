@@ -40,6 +40,7 @@ from autobook.discover.favourites import FOLDER_WORDS
 from autobook.discover.walk import IMAGE_EXTS
 from autobook.export.profile import load_profile
 from autobook.files import read_json, set_aside, warn_once, write_json, write_text
+from autobook.pipeline.relocate import MARKER
 from autobook.plan import history
 from autobook.plan.models import BookPlan
 from autobook.settings import Work
@@ -237,24 +238,51 @@ def _folder_key(path) -> str:
     return os.path.normcase(str(p))
 
 
+def photo_folders(work: Work) -> list[Path]:
+    """Where the photos of a book are: the folder it was made from, or those of `autobook scan`."""
+    marker = work.root / MARKER
+    if marker.exists():
+        return [Path(marker.read_text(encoding="utf-8").strip())]
+    if not work.catalog.exists():
+        return []
+    try:
+        cat = Catalog(work.catalog)
+        try:
+            return [Path(r) for r in cat.kv_get("roots", [])]
+        finally:
+            cat.close()
+    except sqlite3.DatabaseError as e:
+        warn_once(log, "cannot read %s: %s", work.catalog, e)
+        return []
+
+
 def book_folders(library: Path) -> dict[str, str]:
     """Photo folder -> the book made from it, to recognise a folder that is picked again."""
     out: dict[str, str] = {}
     for name, work in list_books(library).items():
-        marker = work.root / ".autobook-book"
-        roots = [marker.read_text(encoding="utf-8").strip()] if marker.exists() else []
-        if not roots and work.catalog.exists():
-            try:
-                cat = Catalog(work.catalog)
-                try:
-                    roots = cat.kv_get("roots", [])
-                finally:
-                    cat.close()
-            except sqlite3.DatabaseError as e:
-                log.warning("cannot read %s: %s", work.catalog, e)
-        for r in roots:
+        for r in photo_folders(work):
             out.setdefault(_folder_key(r), name)
     return out
+
+
+def plan_version(work: Work) -> str | None:
+    """What a page's plan is based on, to notice that the book was changed somewhere else meanwhile."""
+    return history.signature(BookPlan.load(work.plan)) if work.plan.exists() else None
+
+
+NOT_WORTH_MENTIONING = ("duplicate of", "too small")  # the same file twice, icons
+SKIPPED_NAMES = 30  # names shown per reason
+
+
+def skipped_photos(errors: list) -> list[dict]:
+    """The photos a scan left out, by reason: [{why: cloud | large | broken, n, files}]."""
+    found: dict[str, list[str]] = {}
+    for path, why in errors:
+        if not why.startswith(NOT_WORTH_MENTIONING):
+            kind = "cloud" if why.startswith("cloud-only") else "large" if why.startswith("larger than") else "broken"
+            found.setdefault(kind, []).append(Path(path).name)
+    return [{"why": k, "n": len(found[k]), "files": sorted(found[k])[:SKIPPED_NAMES]}
+            for k in ("cloud", "broken", "large") if k in found]
 
 
 def list_dir(path: Path) -> dict:
@@ -285,7 +313,10 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
     library.mkdir(parents=True, exist_ok=True)
     app = FastAPI(title="autobook", docs_url=None, redoc_url=None, openapi_url=None)
     locks: dict[str, threading.Lock] = {}
+    asked: dict[str, object] = {}  # job -> what it was asked for
     jobs: dict[str, dict] = {}
+    starting = threading.Lock()  # two clicks (or two tabs) at the same moment
+    refilled: dict[str, str] = {}  # book -> version of its plan before autobook itself added photos
     static = resources.files("autobook.web").joinpath("static")
 
     def auth(request: Request) -> None:
@@ -303,13 +334,21 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
     def lock(name: str) -> threading.Lock:
         return locks.setdefault(name, threading.Lock())
 
-    def start_job(fn: Callable, book_name: str | None = None, kind: str = "") -> dict:
+    def start_job(fn: Callable, book_name: str | None = None, kind: str = "", once=None) -> dict:
         """Run fn(progress) in a thread; the page polls GET /api/job/{id} (browsers give up on
         responses after ~5 minutes, and AI runs can take longer). A page opened later finds the
-        book's running job in its state and follows it."""
-        jid = secrets.token_hex(8)
-        job = jobs[jid] = {"id": jid, "kind": kind, "status": "running", "stage": "", "done": 0, "total": 0,
-                           "book": book_name}
+        book's running job in its state and follows it.
+        once: what the job was asked for. The same again while it is still running (a double click, a second
+        tab) follows that job instead of doing, and paying for, everything twice."""
+        with starting:
+            if once is not None:
+                for j in jobs.values():
+                    if (j["status"], j["book"], j["kind"]) == ("running", book_name, kind) and asked.get(j["id"]) == once:
+                        return {"job": j["id"]}
+            jid = secrets.token_hex(8)
+            asked[jid] = once
+            job = jobs[jid] = {"id": jid, "kind": kind, "status": "running", "stage": "", "done": 0, "total": 0,
+                               "book": book_name}
 
         def progress(stage: str, done: int, total: int) -> None:
             job.update(stage=stage, done=done, total=total)
@@ -327,7 +366,7 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
         return {"job": jid}
 
     def running_job(name: str) -> dict | None:
-        found = [j for j in jobs.values() if j["book"] == name and j["status"] == "running"]
+        found = [j for j in list(jobs.values()) if j["book"] == name and j["status"] == "running"]
         return {k: found[-1][k] for k in ("id", "kind", "stage", "done", "total")} if found else None
 
     def ai_ready() -> bool:
@@ -489,6 +528,8 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
             raise HTTPException(404, "no preview") from e
         return FileResponse(out, media_type="image/jpeg", headers={"Cache-Control": "max-age=86400"})
 
+    making = threading.Lock()
+
     @app.post("/api/books")
     def new_book(body: dict = Body(...), _=Depends(auth)):
         from autobook.pipeline.scan import run_scan
@@ -496,16 +537,17 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
         folder = Path(str(body.get("folder", ""))).expanduser()
         if not folder.is_dir():
             raise HTTPException(422, "pick a folder with photos")
-        made = book_folders(library).get(_folder_key(folder))
-        if made and not body.get("again"):  # the same folder again: open that book (a second one on request)
-            raise HTTPException(409, {"book": made, "message": f"{folder} already has a book: {made}"})
-        base = BAD_NAME.sub("", str(body.get("name") or folder.name)).strip(" .") or "book"
-        name, k = base, 2
-        existing = list_books(library)
-        while name in existing or (library / name).exists():
-            name, k = f"{base} ({k})", k + 1
-        work = Work(library / name).ensure()
-        write_text(work.root / ".autobook-book", str(folder))
+        with making:  # two clicks make one book
+            made = book_folders(library).get(_folder_key(folder))
+            if made and not body.get("again"):  # the same folder again: open that book (a second one on request)
+                raise HTTPException(409, {"book": made, "message": f"{folder} already has a book: {made}"})
+            base = BAD_NAME.sub("", str(body.get("name") or folder.name)).strip(" .") or "book"
+            name, k = base, 2
+            existing = list_books(library)
+            while name in existing or (library / name).exists():
+                name, k = f"{base} ({k})", k + 1
+            work = Work(library / name).ensure()
+            write_text(work.root / MARKER, str(folder))
 
         def scan(progress):
             with lock(name):
@@ -513,24 +555,42 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
         return {**start_job(scan, name, "scan"), "book": name}
 
     @app.post("/api/books/{name}/scan")
-    def scan_on(name: str, _=Depends(auth)):
-        """Go on with a scan that did not finish (autobook was closed): what it had found is still there."""
+    def scan_on(name: str, body: dict = Body(default={}), _=Depends(auth)):
+        """Go on with a scan that did not finish (autobook was closed): what it had found is still there.
+        again: look once more, for photos that could not be read before. Only until there is a selection."""
         from autobook.pipeline.scan import run_scan
 
         work = book(name)
-        if (job := running_job(name)) and job["kind"] == "scan":
-            return {"job": job["id"]}
-        marker = work.root / ".autobook-book"
-        folder = Path(marker.read_text(encoding="utf-8").strip()) if marker.exists() else None
-        if work.summary.exists() or folder is None:
+        folders = photo_folders(work)
+        if not folders or work.plan.exists() or (work.summary.exists() and not body.get("again")):
             raise HTTPException(409, "this book has no unfinished scan")
-        if not folder.is_dir():
-            raise HTTPException(422, {"message": f"the folder is not there: {folder}", "folder": str(folder)})
+        if gone := [f for f in folders if not f.is_dir()]:
+            raise HTTPException(422, {"message": f"the folder is not there: {gone[0]}", "folder": str(gone[0])})
 
         def scan(progress):
             with lock(name):
-                return run_scan([folder], work, progress=progress)
-        return start_job(scan, name, "scan")
+                summary = run_scan(folders, work, progress=progress)
+                work.questions.unlink(missing_ok=True)  # they follow from what the scan found
+            return summary
+        return start_job(scan, name, "scan", once=True)
+
+    @app.post("/api/books/{name}/move")
+    def move(name: str, body: dict = Body(...), _=Depends(auth)):
+        """The photos lie in another folder now. The job answers {ok, found, gone}; ok False: it was the wrong
+        folder, nothing has changed."""
+        from autobook.pipeline.relocate import relocate
+
+        work, folder = book(name), Path(str(body.get("folder", ""))).expanduser()
+        if not folder.is_dir():
+            raise HTTPException(422, "pick a folder with photos")
+
+        def look(progress):
+            with lock(name):
+                if work.summary.exists():
+                    return relocate(work, folder, progress)
+                write_text(work.root / MARKER, str(folder))  # the scan did not finish: it goes on in there
+                return {"ok": True, "found": 0, "gone": 0}
+        return start_job(look, name, "move", once=_folder_key(folder))
 
     @app.post("/api/books/{name}/restore")
     def restore(name: str, _=Depends(auth)):
@@ -569,6 +629,7 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
                                     "w": p["width"], "h": p["height"], "fav": level(p["path"], roots, markers)}
                           for p in cat.joined()}
                 cost = cat.total_cost()
+                skipped = skipped_photos(cat.kv_get("scan_errors", []))
             finally:
                 cat.close()
         except sqlite3.DatabaseError as e:
@@ -590,7 +651,7 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
         return {"name": name, "info": info, "summary": summary, "suggest": suggest,
                 "questions": read_json(work.questions), "brief": read_json(work.brief),
                 "questions_meta": read_json(work.root / QUESTIONS_META, {}),
-                "plan": plan_now(work), "photos": photos, "cost": round(cost, 4),
+                "plan": plan_now(work), "version": plan_version(work), "photos": photos, "skipped": skipped, "cost": round(cost, 4),
                 "gold": read_json(work.root / "gold.json", {"favourites": []}),
                 "exported": manifest is not None, "ai_available": ai_ready(),
                 "job": running_job(name), "layout_outdated": info["layout_outdated"],
@@ -671,7 +732,7 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
             write_json(work.questions, [q.model_dump() for q in qs], indent=2)
             write_json(work.root / QUESTIONS_META, {"lang": lang, "ai": use_ai})
             return [q.model_dump() for q in qs]
-        return start_job(make, name, "questions")
+        return start_job(make, name, "questions", once=(lang, use_ai))
 
     @app.post("/api/books/{name}/settings")
     def settings(name: str, body: dict = Body(...), _=Depends(auth)):
@@ -733,11 +794,14 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
                 plan.save(work.plan, work.plan_history)
                 history.clear(work.plan_history)
             return json.loads(work.plan.read_text(encoding="utf-8"))
-        return start_job(make, name, "select")
+        return start_job(make, name, "select", once=brief.model_dump(exclude={"created"}))
 
     @app.post("/api/books/{name}/plan")
-    def save_plan(name: str, body: dict = Body(...), label: str = "", undo: bool = False, _=Depends(auth)):
-        """label: what was changed (for Undo). undo: the plan is an earlier version again."""
+    def save_plan(name: str, body: dict = Body(...), label: str = "", undo: bool = False, base: str = "",
+                  _=Depends(auth)):
+        """label: what was changed (for Undo). undo: the plan is an earlier version again. base: the version the
+        change was made to; when the book is another one by now (a second tab), nothing is saved and the page
+        asks. Without base the plan is saved in any case; Undo still reaches the version it replaces."""
         work = book(name)
         cat = Catalog(work.catalog)
         try:  # photos added in the UI arrive as {id, ...}; fill the rest from the catalog
@@ -746,7 +810,9 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
                     row = cat.photo(p.get("id", ""))
                     if row is None:
                         raise HTTPException(422, f"unknown photo id {p.get('id')!r}")
-                    if not p.get("path"):
+                    if p.get("path"):
+                        p["path"] = row["path"]  # an older version may name the folder before a move
+                    else:
                         p.update(path=row["path"], ts=row["taken"], ts_source=row["ts_source"],
                                  width=row["width"], height=row["height"],
                                  gps=[row["lat"], row["lon"]] if row["lat"] is not None else None)
@@ -756,14 +822,25 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
             plan = BookPlan.model_validate(body)
         except Exception as e:
             raise HTTPException(422, f"invalid plan: {e}") from e
+        new = history.signature(plan)
         with lock(name):
             before = plan_now(work)
+            now = plan_version(work)
+            # photos that autobook added itself while the page went on changing are added again by the next layout
+            if base and now and now not in (base, new) and refilled.get(name) != base:
+                raise HTTPException(409, {"changed": True, "message": "this book was changed in another window"})
+            refilled.pop(name, None)
             if undo:
                 history.back_to(work.plan_history, plan)
-            elif before and history.signature(BookPlan.model_validate(before)) != history.signature(plan):
+            elif before and now != new:
                 history.push(work.plan_history, before, label)
             plan.save(work.plan)
-        return {"ok": True, "photos": plan.photo_count()}
+        return {"ok": True, "photos": plan.photo_count(), "version": new}
+
+    @app.get("/api/books/{name}/version")
+    def version_now(name: str, _=Depends(auth)):
+        """Asked when a tab comes to the front again: is what it shows still the book?"""
+        return {"version": plan_version(book(name)), "busy": running_job(name) is not None}
 
     @app.get("/api/books/{name}/history")
     def undo_steps(name: str, _=Depends(auth)):
@@ -778,7 +855,7 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
 
     @app.post("/api/books/{name}/export")
     def do_export(name: str, body: dict = Body(default={}), _=Depends(auth)):
-        from autobook.export.fotobuch import ExportConflict, export
+        from autobook.export.fotobuch import ExportConflict, PhotosMissing, export
 
         work = book(name)
 
@@ -801,6 +878,8 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
                                                 target=target)
                         if not added:  # nothing left to add: the blank pages stay
                             break
+                        if not filled:
+                            refilled[name] = plan_version(work)
                         history.push(work.plan_history, read_json(work.plan), "")
                         plan.save(work.plan)
                         r = export(plan, work, profile=None, progress=progress)
@@ -809,6 +888,10 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
                         r.warnings.insert(0, f"{filled} photos added instead of blank pages")
                 except ExportConflict as e:
                     return {"ok": False, "conflict": True, "error": str(e)}
+                except PhotosMissing as e:
+                    folders = photo_folders(work)
+                    return {"ok": False, "missing": e.ids, "folder": next((str(f) for f in folders if not f.is_dir()), None),
+                            "error": "\n".join([str(e), *map(str, folders)])}
             return {"ok": True, "pages": r.pages, "mode": r.mode, "warnings": r.warnings, "pdf": str(r.pdf),
                     "blank_pages": r.blank_pages, "filled": filled}
         return start_job(make, name, "export")
@@ -887,7 +970,7 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
                     if top and top[0][0]:
                         folders[c.id] = clean_label(top[0][0]) or top[0][0]
             return {"tone": tone, "subtitles": subtitles, "book": book_opts, "chapters": chapters, "folders": folders}
-        return start_job(make, name, "titles")
+        return start_job(make, name, "titles", once=(tone, subtitles, fresh, only))
 
     @app.post("/api/books/{name}/release")
     def do_release(name: str, _=Depends(auth)):
@@ -899,7 +982,7 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
             progress("release", 0, 1)
             with lock(name):
                 return release(work).as_dict()
-        return start_job(make, name, "release")
+        return start_job(make, name, "release", once=(_mtime(work.plan), _mtime(work.manifest)))
 
     def _project(work: Work) -> Path:
         m = read_json(work.manifest)

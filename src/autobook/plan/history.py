@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
@@ -67,6 +68,21 @@ def back_to(folder: Path, plan: BookPlan) -> None:
         if entries[k]["sig"] == sig:
             _write(folder, entries[:k])
             return
+
+
+def rewrite(folder: Path, change: Callable[[BookPlan], BookPlan]) -> None:
+    """Apply something that is no change of the book (the photos lie in another folder) to every version."""
+    entries = {e["id"]: e for e in _read(folder)}
+    for f in sorted(folder.glob("plan-*.json")):
+        try:
+            plan = change(BookPlan.load(f))
+        except (OSError, ValueError):  # a damaged version stays as it is
+            continue
+        plan.save(f)
+        if (e := entries.get(f.stem.removeprefix("plan-"))):
+            e["sig"] = signature(plan)
+    if entries:
+        _write(folder, list(entries.values()))
 
 
 def clear(folder: Path) -> None:
