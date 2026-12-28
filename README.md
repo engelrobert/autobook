@@ -32,6 +32,10 @@ If you moved or renamed the folder with your photos, autobook asks where they ar
 their content. A book that is open in two windows is never overwritten without asking. Photos autobook could
 not look at (only in the cloud, damaged) are listed in step 2, with the reason.
 
+The ⋯ button of a book on the first page renames, duplicates or deletes it. A copy takes along everything,
+also the AI answers, so nothing is paid for twice. A deleted book can be brought back for 30 days; your photos
+are never deleted. Books outside the library folder (made with the command line) only leave the page.
+
 ## Install on Linux (or Windows from source)
 
 1. Python 3.12+ and [uv](https://docs.astral.sh/uv/).

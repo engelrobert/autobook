@@ -1,6 +1,6 @@
 // New book, step 1: choose the folder with the photos, name the book, let autobook look at them.
 
-import { api, bookUrl, enc, poll } from "../api.js";
+import { api, bookUrl, enc, nameOf, poll } from "../api.js";
 import { el, icon, progressBar, show } from "../dom.js";
 import { dateRange, num, t } from "../i18n.js";
 
@@ -73,7 +73,7 @@ async function render(path) {
       el("span", { class: "muted small" }, meta),
       d.favourites ? el("span", { class: "pill gold" }, icon("star", 15, { fill: "var(--gold)", color: "var(--gold)", width: 1.5 }),
         t("new.withFavourites")) : null,
-      d.book ? el("span", { class: "pill accent" }, icon("book", 15, { width: 1.8 }), t("new.isBook", { name: d.book })) : null,
+      d.book ? el("span", { class: "pill accent" }, icon("book", 15, { width: 1.8 }), t("new.isBook", { name: nameOf(d.book) })) : null,
       picked ? el("span", { class: "picked-mark" }, icon("check", 20, { color: "#fff", width: 3 })) : null),
       d.subfolders ? el("button", { class: "btn small ghost open-btn", onclick: () => render(d.path) },
         t("new.open"), icon("right", 18)) : null);
@@ -98,10 +98,10 @@ async function render(path) {
         el("div", { class: "grow col" },
           el("span", { class: "muted small" }, t("new.selected")),
           el("span", { class: "serif h3" }, selected.label),
-          el("span", { class: "muted small" }, t("new.alreadyBook", { name: selected.book }), " ",
+          el("span", { class: "muted small" }, t("new.alreadyBook", { name: nameOf(selected.book) }), " ",
             el("button", { class: "link", onclick: () => { selected.again = true; drawBar(); } }, t("new.secondBook")))),
         el("a", { class: "btn primary big", href: bookUrl(selected.book, "selection"), onclick: () => remember("") },
-          t("new.openBook", { name: selected.book }), icon("next", 22))));
+          t("new.openBook", { name: nameOf(selected.book) }), icon("next", 22))));
       return;
     }
     const name = el("input", { type: "text", value: selected.label, maxlength: "80", "aria-label": t("new.bookName") });

@@ -41,6 +41,14 @@ export const bookApi = (name, path) => `/api/books/${enc(name)}/${path}`;
 export const bookUrl = (name, step) => `#/b/${enc(name)}/${step}`;
 export const thumbUrl = (name, id, size = 320) => `/thumb/${enc(name)}/${size}/${id}.jpg`;
 
+// What a book is called on the shelf: the name you gave it, its title, else its folder
+export const shownName = b => b.label || b.title || b.name;
+
+export function nameOf(name) {
+  const b = G.books.find(x => x.name === name);
+  return b ? shownName(b) : name;
+}
+
 export async function loadBook(name) {
   return api("GET", bookApi(name, "state"));
 }

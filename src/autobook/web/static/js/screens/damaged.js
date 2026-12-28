@@ -1,6 +1,6 @@
 // A book that cannot be opened because one of its files is damaged: what happened, and the way back.
 
-import { api, bookApi, bookUrl } from "../api.js";
+import { api, bookApi, bookUrl, nameOf } from "../api.js";
 import { el, show, toast } from "../dom.js";
 import { clock, date, num, t } from "../i18n.js";
 
@@ -20,7 +20,7 @@ export function damaged(name, info) {
     }
   } }, t(good ? "damaged.restore" : "damaged.again"));
   show(el("div", { class: "page narrow" },
-    el("h1", {}, t("damaged.title", { name })),
+    el("h1", {}, t("damaged.title", { name: nameOf(name) })),
     el("p", { class: "lead" }, t("damaged.lead")),
     el("p", {}, info.catalog ? t("damaged.catalog", { folder: info.folder })
       : good ? t("damaged.last", { date: date(good.time), time: clock(good.time), n: good.photos, nf: num(good.photos) })

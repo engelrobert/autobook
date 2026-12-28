@@ -10,7 +10,10 @@ import json
 import logging
 import os
 import secrets
+import shutil
+import stat
 import time
+from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
 
@@ -79,3 +82,32 @@ def set_aside(path: Path) -> Path:
     kept = path.with_name(f"{path.stem}.damaged-{datetime.now():%Y%m%d-%H%M%S-%f}{path.suffix}")
     replace(path, kept)
     return kept
+
+
+def remove_tree(folder: Path, originals: Iterable[str] = ()) -> None:
+    """Delete a folder with its content. Windows refuses to delete read-only files (Git makes its objects
+    read-only), so those are made writable first. A staged photo is a link to the original and shares that
+    mark with it: originals says where those are, so that they get it back."""
+    where: dict[tuple, str] = {}
+
+    def writable_and_retry(func, path, exc):
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            return
+        if st.st_mode & stat.S_IWRITE:
+            raise exc
+        if st.st_nlink > 1 and not where:
+            for p in originals:
+                try:
+                    o = os.stat(p)
+                    where[(o.st_dev, o.st_ino)] = p
+                except OSError:
+                    continue
+        os.chmod(path, stat.S_IWRITE)
+        func(path)
+        if original := where.get((st.st_dev, st.st_ino)):
+            os.chmod(original, stat.S_IMODE(st.st_mode))
+
+    if folder.exists():
+        shutil.rmtree(folder, onexc=writable_and_retry)

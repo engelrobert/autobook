@@ -40,6 +40,26 @@ from autobook.discover.favourites import FOLDER_WORDS
 from autobook.discover.walk import IMAGE_EXTS
 from autobook.export.profile import load_profile
 from autobook.files import read_json, set_aside, warn_once, write_json, write_text
+from autobook.library import (
+    KEEP_DAYS,
+    RELEASE,
+    HoldsPhotos,
+    NoSpace,
+    bring_back,
+    copy_book,
+    delete_book,
+    empty_old_trash,
+    free_name,
+    list_books,
+    outside,
+    photo_folders,
+    register_book,  # noqa: F401 - used by the command line and the tests from here
+    remove_for_good,
+    set_shelf_name,
+    shelf_name,
+    trash,
+    trash_count,
+)
 from autobook.pipeline.relocate import MARKER
 from autobook.plan import history
 from autobook.plan.models import BookPlan
@@ -49,11 +69,10 @@ from autobook.thumbs import MID_SIZE, ensure_thumb, preview_of
 log = logging.getLogger("autobook.web")
 
 PID = re.compile(r"^p[0-9a-f]{15}$")
-BAD_NAME = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 COOKIE = "autobook_token"
-REGISTRY = "books.json"  # in the library: extra work directories outside it
 UPDATE_EVERY_S = 6 * 3600  # how often the running app looks for a new version
-RELEASE = "release.json"  # in a work dir: the last print-file check (written by export.release.release)
+TRASH_EVERY_S = 24 * 3600  # how often it looks for deleted books that have been in the trash long enough
+NAME_LENGTH = 120  # characters of a book's name on the shelf
 QUESTIONS_META = "questions_meta.json"  # language of the saved questions, and whether the AI wrote them
 STATIC = re.compile(r"^(?:[a-z0-9_-]+/){0,2}[a-z0-9_.-]+\.(js|css|json|woff2|svg)$")
 MEDIA = {"js": "text/javascript", "css": "text/css", "json": "application/json", "woff2": "font/woff2",
@@ -75,36 +94,6 @@ def plan_damage(work: Work) -> str | None:
     except ValueError as e:  # not JSON, or not a plan
         return f"{work.plan.name}: {str(e).splitlines()[0]}"
     return None
-
-
-def register_book(library: Path, work: Path) -> None:
-    """Remember a work directory outside the library (e.g. made with the CLI)."""
-    reg = library / REGISTRY
-    data = read_json(reg)
-    if data is None:
-        if reg.exists():
-            set_aside(reg)
-        data = {"extra": []}
-    path = str(Path(work).resolve())
-    if path not in data["extra"]:
-        data["extra"].append(path)
-        write_json(reg, data)
-
-
-def list_books(library: Path) -> dict[str, Work]:
-    """Book name -> work dir: folders in the library with a catalog, plus registered ones."""
-    books: dict[str, Work] = {}
-    for d in sorted(library.iterdir()) if library.exists() else []:
-        if d.is_dir() and ((d / "catalog.sqlite").exists() or (d / ".autobook-book").exists()):
-            books[d.name] = Work(d)
-    for path in read_json(library / REGISTRY, {"extra": []})["extra"]:
-        p = Path(path)
-        if p.is_dir() and (p / "catalog.sqlite").exists():
-            name, k = p.name, 2
-            while name in books and books[name].root != p:
-                name, k = f"{p.name} ({k})", k + 1
-            books[name] = Work(p)
-    return books
 
 
 def _mtime(p: Path) -> float:
@@ -156,7 +145,7 @@ def book_info(name: str, work: Work) -> dict:
             "layout_outdated": fresh["layout_outdated"], "print_outdated": fresh["print_outdated"],
             "photos": (summary or {}).get("photos"), "date_from": (summary or {}).get("date_from"),
             "date_to": (summary or {}).get("date_to"),
-            "title": (plan or {}).get("book", {}).get("title"),
+            "title": (plan or {}).get("book", {}).get("title"), "label": shelf_name(work),
             "cover": (plan or {}).get("book", {}).get("cover_photo") or _sample_photo(summary),
             "updated": max((p.stat().st_mtime for p in (work.plan, work.summary, work.brief) if p.exists()),
                            default=0)}
@@ -171,7 +160,7 @@ def shelf_card(name: str, work: Work) -> dict:
     if why:
         warn_once(log, "the book %r cannot be read: %s", name, why)
         info = {"name": name, "profile": "square-21", "in_book": 0, "photos": 0, "date_from": None, "date_to": None,
-                "title": None, "cover": None, "updated": _mtime(work.plan), "folder": None, "layout_outdated": True,
+                "title": None, "label": None, "cover": None, "updated": _mtime(work.plan), "folder": None, "layout_outdated": True,
                 "print_outdated": True, **info, "state": "damaged"}
     return info
 
@@ -238,24 +227,6 @@ def _folder_key(path) -> str:
     return os.path.normcase(str(p))
 
 
-def photo_folders(work: Work) -> list[Path]:
-    """Where the photos of a book are: the folder it was made from, or those of `autobook scan`."""
-    marker = work.root / MARKER
-    if marker.exists():
-        return [Path(marker.read_text(encoding="utf-8").strip())]
-    if not work.catalog.exists():
-        return []
-    try:
-        cat = Catalog(work.catalog)
-        try:
-            return [Path(r) for r in cat.kv_get("roots", [])]
-        finally:
-            cat.close()
-    except sqlite3.DatabaseError as e:
-        warn_once(log, "cannot read %s: %s", work.catalog, e)
-        return []
-
-
 def book_folders(library: Path) -> dict[str, str]:
     """Photo folder -> the book made from it, to recognise a folder that is picked again."""
     out: dict[str, str] = {}
@@ -316,6 +287,7 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
     asked: dict[str, object] = {}  # job -> what it was asked for
     jobs: dict[str, dict] = {}
     starting = threading.Lock()  # two clicks (or two tabs) at the same moment
+    making = threading.Lock()  # book folders appear and disappear one at a time
     refilled: dict[str, str] = {}  # book -> version of its plan before autobook itself added photos
     static = resources.files("autobook.web").joinpath("static")
 
@@ -341,6 +313,8 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
         once: what the job was asked for. The same again while it is still running (a double click, a second
         tab) follows that job instead of doing, and paying for, everything twice."""
         with starting:
+            if book_name is not None:
+                book(book_name)  # deleted a moment ago, in another window
             if once is not None:
                 for j in jobs.values():
                     if (j["status"], j["book"], j["kind"]) == ("running", book_name, kind) and asked.get(j["id"]) == once:
@@ -369,6 +343,11 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
         found = [j for j in list(jobs.values()) if j["book"] == name and j["status"] == "running"]
         return {k: found[-1][k] for k in ("id", "kind", "stage", "done", "total")} if found else None
 
+    def not_busy(name: str, but: str = "") -> None:
+        """Not while autobook is working on this book (except for a job of this kind)."""
+        if (j := running_job(name)) and j["kind"] != but:
+            raise HTTPException(409, {"busy": True, "message": "autobook is working on this book"})
+
     def ai_ready() -> bool:
         """An AI client can be made now (a key entered in the page counts at once)."""
         return ai_factory is not None and bool(getattr(ai_factory, "ready", lambda: True)())
@@ -383,6 +362,14 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
 
     if updater.enabled:
         threading.Thread(target=check_now_and_then, daemon=True, name="autobook-update-check").start()
+
+    def empty_trash_now_and_then():
+        while True:
+            with making:
+                empty_old_trash(library)
+            time.sleep(TRASH_EVERY_S)
+
+    threading.Thread(target=empty_trash_now_and_then, daemon=True, name="autobook-trash").start()
 
     # ── app: alive check, OpenAI key, updates ────────────────────────────
     @app.get("/api/ping")
@@ -473,7 +460,10 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
         from autobook.export.profile import available_profiles, load_profile
         from autobook.export.style import FRAME_MM, SWATCHES, ink_for
 
-        return {"books": [{**shelf_card(n, w), "job": running_job(n)} for n, w in list_books(library).items()],
+        return {"books": [{**shelf_card(n, w), "job": running_job(n),
+                           "outside": str(w.root) if outside(library, w) else None}
+                          for n, w in list_books(library).items()],
+                "deleted": trash_count(library), "keep_days": KEEP_DAYS,
                 "library": str(library), "ai_available": ai_ready(),
                 "version": updater.status()["current"], "updates": updater.enabled or bool(updater.status()["feed"]),
                 "swatches": [{"key": k, "bg": v, "ink": ink_for(v)} for k, v in SWATCHES.items()],
@@ -528,8 +518,6 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
             raise HTTPException(404, "no preview") from e
         return FileResponse(out, media_type="image/jpeg", headers={"Cache-Control": "max-age=86400"})
 
-    making = threading.Lock()
-
     @app.post("/api/books")
     def new_book(body: dict = Body(...), _=Depends(auth)):
         from autobook.pipeline.scan import run_scan
@@ -541,11 +529,7 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
             made = book_folders(library).get(_folder_key(folder))
             if made and not body.get("again"):  # the same folder again: open that book (a second one on request)
                 raise HTTPException(409, {"book": made, "message": f"{folder} already has a book: {made}"})
-            base = BAD_NAME.sub("", str(body.get("name") or folder.name)).strip(" .") or "book"
-            name, k = base, 2
-            existing = list_books(library)
-            while name in existing or (library / name).exists():
-                name, k = f"{base} ({k})", k + 1
+            name = free_name(library, str(body.get("name") or folder.name))
             work = Work(library / name).ensure()
             write_text(work.root / MARKER, str(folder))
 
@@ -605,6 +589,90 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
                 good[0].save(work.plan)
                 history.back_to(work.plan_history, good[0])
         return {"restored": good is not None}
+
+    # ── the shelf: name, copy, delete ────────────────────────────────────
+    def _name_from(body: dict) -> str:
+        name = " ".join(str(body.get("name") or "").split())[:NAME_LENGTH]
+        if not name:
+            raise HTTPException(422, "a book needs a name")
+        return name
+
+    @app.post("/api/books/{name}/rename")
+    def rename(name: str, body: dict = Body(...), label: str = "", _=Depends(auth)):
+        """The name on the shelf. cover: it also becomes the title on the cover (label: what Undo calls that)."""
+        work, new = book(name), _name_from(body)
+        if not body.get("cover"):
+            title = ((read_json(work.plan) or {}).get("book") or {}).get("title")
+            set_shelf_name(work, None if new == title else new)
+            return {"ok": True}
+        not_busy(name)
+        with lock(name):
+            if not work.plan.exists() or plan_damage(work):
+                raise HTTPException(409, "this book has no title yet")
+            before = plan_now(work)
+            plan = BookPlan.model_validate(before)
+            if plan.book.title != new:
+                history.push(work.plan_history, before, label)
+                plan.book.title = new
+                plan.save(work.plan)
+            set_shelf_name(work, None)
+        return {"ok": True}
+
+    @app.post("/api/books/{name}/copy")
+    def copy(name: str, body: dict = Body(...), _=Depends(auth)):
+        """The same book once more. The job answers {book}, or {space: bytes} when the drive is too full."""
+        work, new = book(name), _name_from(body)
+        not_busy(name, but="copy")
+        if not work.summary.exists() or plan_damage(work):
+            raise HTTPException(409, "this book cannot be copied")
+
+        def make(progress):
+            with lock(name):
+                try:
+                    return {"book": copy_book(library, work, new, progress, making)}
+                except NoSpace as e:
+                    return {"book": None, "space": e.need}
+        return start_job(make, name, "copy", once=new)
+
+    @app.delete("/api/books/{name}")
+    def delete(name: str, _=Depends(auth)):
+        """Into the trash; the answer's id brings it back. A book outside the library only leaves the shelf."""
+        with starting:  # no job for it can start meanwhile
+            work = book(name)
+            not_busy(name)
+            with lock(name), making:
+                try:
+                    tid = delete_book(library, name, work)
+                except HoldsPhotos as e:
+                    raise HTTPException(409, {"photos": str(e), "message": "original photos are in the book's folder"}) from e
+                except PermissionError as e:
+                    log.warning("cannot delete %r: %s", name, e)
+                    raise HTTPException(409, {"open": True, "message": f"a file of this book is open: {e}"}) from e
+                except RuntimeError as e:
+                    raise HTTPException(409, str(e)) from e
+        refilled.pop(name, None)
+        return {"id": tid}
+
+    @app.get("/api/trash")
+    def trash_list(_=Depends(auth)):
+        return {"books": trash(library)}
+
+    @app.post("/api/trash/{tid}/restore")
+    def trash_restore(tid: str, _=Depends(auth)):
+        with making:
+            try:
+                return {"book": bring_back(library, tid)}
+            except KeyError:
+                raise HTTPException(404, "no such deleted book") from None
+
+    @app.delete("/api/trash/{tid}")
+    def trash_remove(tid: str, _=Depends(auth)):
+        with making:
+            try:
+                remove_for_good(library, tid)
+            except KeyError:
+                raise HTTPException(404, "no such deleted book") from None
+        return {"ok": True}
 
     # ── one book ─────────────────────────────────────────────────────────
     @app.get("/api/books/{name}/state")
@@ -824,6 +892,7 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
             raise HTTPException(422, f"invalid plan: {e}") from e
         new = history.signature(plan)
         with lock(name):
+            book(name)  # not deleted meanwhile
             before = plan_now(work)
             now = plan_version(work)
             # photos that autobook added itself while the page went on changing are added again by the next layout

@@ -55,6 +55,8 @@ const ICONS = {
   crop: [["p", "M7 3v14h14"], ["p", "M3 7h14v14"]],
   undo: [["p", "M8 5L4 9l4 4"], ["p", "M4 9h10a6 6 0 0 1 0 12h-4"]],
   redo: [["p", "M16 5l4 4-4 4"], ["p", "M20 9H10a6 6 0 0 0 0 12h4"]],
+  copy: [["r", 8.5, 8.5, 11.5, 11.5, 1.8], ["p", "M15.5 8.5V5.8c0-1-.8-1.8-1.8-1.8H5.8C4.8 4 4 4.8 4 5.8v7.9c0 1 .8 1.8 1.8 1.8h2.7"]],
+  trash: [["p", "M4.5 7h15M9.5 7V4.5h5V7M6.5 7l.8 12.5h9.4L17.5 7M10 10.5v5.5M14 10.5v5.5"]],
   drag: [["p", "M12 3v18M3 12h18M9 6l3-3 3 3M9 18l3 3 3-3M6 9l-3 3 3 3M18 9l3 3-3 3"]],
 };
 
@@ -103,7 +105,9 @@ export function popup(anchor, items) {
   const r = anchor.getBoundingClientRect();
   const left = Math.min(r.right - menu.offsetWidth, window.innerWidth - menu.offsetWidth - 12);
   menu.style.left = `${Math.max(12, left) + window.scrollX}px`;
-  menu.style.top = `${r.bottom + 8 + window.scrollY}px`;
+  // below the button; above it when it would not fit there
+  const above = r.bottom + 8 + menu.offsetHeight > window.innerHeight && r.top - 8 > menu.offsetHeight;
+  menu.style.top = `${(above ? r.top - 8 - menu.offsetHeight : r.bottom + 8) + window.scrollY}px`;
   setTimeout(() => document.addEventListener("click", closePopups, { once: true }), 0);
   const first = menu.querySelector(".popup-item");
   if (first) first.focus();

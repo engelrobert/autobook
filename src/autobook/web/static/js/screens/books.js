@@ -1,16 +1,22 @@
 // My books: covers on a shelf, the state of each book in words, and "make a new book".
 
 import { keyDialog } from "../appinfo.js";
-import { G, api, bookUrl, profileOf, thumbUrl } from "../api.js";
+import { G, api, bookUrl, profileOf, shownName, thumbUrl } from "../api.js";
 import { el, icon, show } from "../dom.js";
 import { dateRange, num, t } from "../i18n.js";
+import { shelfMenu, trashDialog } from "../shelfmenu.js";
 
 const JOB_TEXT = { scan: "books.job.scan", select: "books.job.select", export: "books.job.export",
   release: "books.job.release", questions: "books.job.questions" };
 
 function status(b) {
-  if (b.job) return { working: true, text: t(JOB_TEXT[b.job.kind] || "books.job.select"),
+  if (b.job && b.job.kind !== "copy") return { working: true, text: t(JOB_TEXT[b.job.kind] || "books.job.select"),
     href: bookUrl(b.name, b.job.kind === "export" ? "book" : b.job.kind === "release" ? "print" : "making") };
+  const s = stateOf(b);
+  return b.job ? { ...s, ready: false, working: true, text: t("books.job.copy") } : s;
+}
+
+function stateOf(b) {
   switch (b.state) {
     case "printed": return { ready: true, text: t("books.state.printed"), href: bookUrl(b.name, "print") };
     case "exported": return { text: t("books.state.exported"), href: bookUrl(b.name, "book") };
@@ -40,13 +46,14 @@ function card(b) {
   const s = status(b);
   const photos = b.in_book ? t("books.inBook", { n: b.in_book })
     : b.photos ? t("books.photos", { n: b.photos, nf: num(b.photos) }) : "";  // not known: nothing is said
-  return el("a", { class: "book-card", href: s.href },
+  return el("div", { class: "book-card" }, el("a", { class: "book-link", href: s.href },
     el("div", { class: "cover-stage" }, bookCover(b)),
     el("div", { class: "book-meta" },
-      el("span", { class: "book-title" }, b.title || b.name),
+      el("span", { class: "book-title" }, shownName(b)),
       el("span", { class: "muted small" }, [dateRange(b.date_from, b.date_to), photos].filter(Boolean).join(" · ")),
       el("span", { class: "pill" + (s.ready ? " ok" : s.damaged ? " gold" : " accent") },
-        s.ready ? icon("check", 16, { width: 2.6 }) : s.damaged ? icon("warn", 16) : el("span", { class: "dot" + (s.working ? " pulse" : "") }), s.text)));
+        s.ready ? icon("check", 16, { width: 2.6 }) : s.damaged ? icon("warn", 16) : el("span", { class: "dot" + (s.working ? " pulse" : "") }), s.text))),
+    shelfMenu(b));
 }
 
 // Filters for the shelf, kept in this browser: search, state, year, order
@@ -54,7 +61,7 @@ const FKEY = "autobook.shelf";
 const SORTS = {
   edited: (a, b) => (b.updated || 0) - (a.updated || 0),
   trip: (a, b) => String(b.date_from || "").localeCompare(String(a.date_from || "")),
-  name: (a, b) => String(a.title || a.name).localeCompare(String(b.title || b.name), undefined, { sensitivity: "base" }),
+  name: (a, b) => shownName(a).localeCompare(shownName(b), undefined, { sensitivity: "base" }),
 };
 
 function loadFilters() {
@@ -71,7 +78,7 @@ function saveFilters(f) {
 
 function matches(b, f) {
   const q = f.q.trim().toLowerCase();
-  if (q && !`${b.title || ""} ${b.name}`.toLowerCase().includes(q)) return false;
+  if (q && !`${b.label || ""} ${b.title || ""} ${b.name}`.toLowerCase().includes(q)) return false;
   if (f.state === "done" && b.state !== "printed") return false;
   if (f.state === "working" && b.state === "printed") return false;
   return !f.year || String(b.date_from || "").slice(0, 4) === f.year;
@@ -130,6 +137,8 @@ export async function books() {
       el("p", { class: "lead" }, all.length ? t("books.lead") : t("books.leadEmpty"))),
     tools,
     shelf,
+    data.deleted ? el("button", { class: "link trash-link", onclick: trashDialog }, icon("trash", 18),
+      t("trash.link", { n: data.deleted })) : null,
     el("div", { class: "tip" }, icon("star", 26, { color: "var(--gold)", width: 1.8 }), el("p", {}, t("books.tip"))),
     G.ai_available ? null : el("p", { class: "muted small" }, t("books.noAi"), " ",
       el("button", { class: "link", onclick: keyDialog }, t("key.enter")))));

@@ -16,12 +16,12 @@ from autobook.export.fotobuch import (
     export,
     fix_dividers,
     load_state,
-    remove_project,
     save_state,
     staged_name,
 )
 from autobook.export.profile import available_profiles, load_profile
 from autobook.export.release import release
+from autobook.files import remove_tree
 from autobook.pipeline.select import build_plan
 from autobook.plan.models import PlanPhoto
 from autobook.render.pages import COVER_SCRIM, hero_crop
@@ -59,7 +59,7 @@ def test_the_project_folder_goes_even_with_read_only_git_objects(tmp_path):
     obj.parent.mkdir(parents=True)
     obj.write_bytes(b"x")
     obj.chmod(0o444)
-    remove_project(tmp_path / "book")
+    remove_tree(tmp_path / "book")
     assert not (tmp_path / "book").exists()
 
 

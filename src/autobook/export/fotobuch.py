@@ -24,7 +24,6 @@ import math
 import os
 import re
 import shutil
-import stat
 import subprocess
 import threading
 import unicodedata
@@ -42,7 +41,7 @@ from autobook.export.paginate import Book, ChapterPages, paginate
 from autobook.export.profile import Profile, load_profile
 from autobook.export.signature import page_signatures
 from autobook.export.style import FRAME_MM, OPENER_PREFIX, paint, rgb
-from autobook.files import read_json, replace, write_json
+from autobook.files import read_json, remove_tree, replace, write_json
 from autobook.i18n import format_range
 from autobook.plan.models import BookPlan, Chapter, PlanPhoto
 from autobook.render.pages import (
@@ -138,17 +137,6 @@ def staged_name(photo: PlanPhoto, used: set[str]) -> str:
         name, k = f"{base}_{k}{ext}", k + 1
     used.add(name.lower())
     return name
-
-
-def remove_project(project_dir: Path) -> None:
-    """Delete Fotobuch's project folder. Git makes its objects read-only, and Windows refuses to delete
-    read-only files, so those are made writable first. Only for the project folder: the staging folders
-    hold hard links to the originals, whose read-only mark must stay."""
-    def writable_and_retry(func, path, _exc):
-        os.chmod(path, stat.S_IWRITE)
-        func(path)
-
-    shutil.rmtree(project_dir, onexc=writable_and_retry)
 
 
 class Made:
@@ -620,7 +608,7 @@ def export(plan: BookPlan, work: Work, profile: Profile | str | None = None, *, 
     if project_dir.exists():
         if not (project_dir / f"{PROJECT}.yaml").exists():
             raise ExportConflict(f"{project_dir} exists but is not an autobook/Fotobuch project; not deleting it")
-        remove_project(project_dir)
+        remove_tree(project_dir)
     r = _fresh(plan, work, profile, fb, project_dir, progress, bool(guides))
     if note:
         r.warnings.insert(0, note)
@@ -879,12 +867,11 @@ def _gen_group_sort_key(data) -> None:
 
 def _fresh(plan, work, profile, fb, project_dir, progress, guides: bool, laid_out: str = "ignore") -> ExportResult:
     work.project_parent.mkdir(parents=True, exist_ok=True)
-    if work.staging.exists():
-        shutil.rmtree(work.staging)
     cat = Catalog(work.catalog)
     warnings: list[str] = []
     made = Made(work)
     try:
+        remove_tree(work.staging, (r["path"] for r in cat.photos(active_only=False)))
         progress("stage", 0, 1)
         photos, groups = _stage(plan, work)
         cover_cfg = cover_config(profile, plan)
@@ -960,7 +947,7 @@ def _update(plan, work, profile, fb, project_dir, progress, guides: bool | None 
         if guides is None:
             guides = bool(read_state(project_dir)["config"].get("preview", {}).get("show_borders", False))
         _need_all(plan, work)
-        remove_project(project_dir)
+        remove_tree(project_dir)
         r = _fresh(plan, work, profile, fb, project_dir, progress, guides, laid_out="exactly")
         r.warnings.insert(0, f"{changes} photos changed and the layout had no manual edits: laid out from scratch")
         return r

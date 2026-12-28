@@ -46,7 +46,9 @@ async function route() {
     } catch (e) {
       header();
       if (e.data?.damaged) return damaged(parts[1], e.data);
-      show(el("div", { class: "page" }, el("h1", {}, t("err.title")), el("p", { class: "lead" }, e.message),
+      const gone = e.status === 404;  // deleted, perhaps in another window
+      show(el("div", { class: "page" }, el("h1", {}, t(gone ? "gone.title" : "err.title")),
+        el("p", { class: "lead" }, gone ? t("gone.lead") : e.message),
         el("a", { class: "btn", href: "#/" }, t("nav.books"))));
       return;
     }

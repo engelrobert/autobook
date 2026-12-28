@@ -109,7 +109,7 @@ details > summary { cursor: pointer; font-weight: 600; min-height: 32px; }
 .pill .dot.pulse { animation: pulse 1.4s ease-in-out infinite; }
 @keyframes pulse { 50% { opacity: .25; } }
 
-#toast { position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); z-index: 60; display: flex; align-items: center;
+#toast { position: fixed; left: 50%; width: max-content; bottom: 28px; transform: translateX(-50%); z-index: 60; display: flex; align-items: center;
   gap: 18px; padding: 10px 10px 10px 22px; border-radius: 999px; background: var(--ink); color: #fff; font-size: 16px;
   box-shadow: 0 10px 30px rgba(0, 0, 0, .25); max-width: calc(100vw - 32px); }
 .toast-action { height: 40px; padding: 0 18px; border: 0; border-radius: 999px; background: #fff; color: var(--ink);
@@ -124,9 +124,12 @@ details > summary { cursor: pointer; font-weight: 600; min-height: 32px; }
 
 /* ── my books ───────────────────────────────────────────────────────── */
 .shelf { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 48px 36px; align-items: start; }
-.book-card { display: flex; flex-direction: column; gap: 14px; text-decoration: none; color: var(--ink); }
-.book-card:hover { color: var(--ink); }
-.book-card:hover .cover-mock { transform: translateY(-4px); }
+.book-card { position: relative; min-width: 0; }
+.book-link, .book-card.new { display: flex; flex-direction: column; gap: 14px; text-decoration: none; color: var(--ink); }
+.book-link:hover, .book-card.new:hover { color: var(--ink); }
+.book-link:hover .cover-mock { transform: translateY(-4px); }
+.book-more { position: absolute; top: 256px; right: -8px; }  /* next to the title, below the cover */
+.book-more:hover, .book-more:focus-visible { background: var(--white); }
 .cover-stage { height: 250px; display: flex; align-items: flex-end; justify-content: center; --cover-h: 230px; }
 .cover-mock { position: relative; border-radius: 3px 8px 8px 3px; overflow: hidden; background: #EDE6DA; transition: transform .2s ease;
   box-shadow: 0 1px 2px rgba(38, 33, 28, .12), 0 14px 30px rgba(38, 33, 28, .18); }
@@ -136,8 +139,7 @@ details > summary { cursor: pointer; font-weight: 600; min-height: 32px; }
 .cover-title { position: absolute; left: 0; right: 0; top: 7%; padding: 0 8%; text-align: center; color: #fff;
   font: 600 clamp(15px, 1.6vw, 21px)/1.2 var(--serif); text-shadow: 0 1px 6px rgba(0, 0, 0, .45); }
 .book-meta { display: flex; flex-direction: column; gap: 6px; }
-.book-title { font: 600 23px/1.2 var(--serif); }
-.book-card.new { gap: 14px; }
+.book-title { font: 600 23px/1.2 var(--serif); padding-right: 40px; overflow-wrap: anywhere; }
 .new-cover { height: 250px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px;
   border: 2px dashed var(--line-strong); border-radius: var(--radius); background: #FBF8F3; transition: border-color .2s; }
 .book-card.new:hover .new-cover { border-color: var(--accent); }
@@ -563,7 +565,15 @@ button.lb-sib:hover { border-color: #fff; }
   background: rgba(30, 26, 22, .45); }
 .modal { display: flex; flex-direction: column; gap: 14px; width: min(560px, 100%); max-height: calc(100vh - 32px); overflow: auto;
   padding: 24px 26px; background: var(--white); border-radius: 18px; box-shadow: 0 24px 60px rgba(0, 0, 0, .35); }
-.modal h2 { margin: 0; }
+.modal h2 { margin: 0; overflow-wrap: anywhere; }
+.modal > p { margin: 0; overflow-wrap: anywhere; }
+.modal.trash-modal { width: min(720px, 100%); }
+.row.end { justify-content: flex-end; }
+.modal .check-row { max-width: none; align-items: center; }
+.trash-link { display: inline-flex; align-items: center; gap: 8px; align-self: flex-start; min-height: 44px; }
+.trash-rows { display: flex; flex-direction: column; }
+.trash-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 14px 0; border-top: 1px solid var(--line); }
+.trash-row .grow { display: flex; flex-direction: column; gap: 2px; min-width: 220px; overflow-wrap: anywhere; }
 .key-input { min-height: 48px; padding: 0 14px; border: 1px solid var(--line); border-radius: 10px; font: 16px var(--sans);
   background: var(--paper); }
 .key-input:focus { outline: 3px solid var(--accent-tint); border-color: var(--accent); }
