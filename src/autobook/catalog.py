@@ -72,21 +72,26 @@ class Catalog:
                               (path, size, mtime)).fetchone()
         return row["id"] if row else None
 
-    def upsert_photo(self, m: PhotoMeta) -> None:
-        r = m.to_row()
+    def upsert_photo(self, m: PhotoMeta, active: bool = True) -> None:
+        r = {**m.to_row(), "active": int(active)}
         cols = ",".join(r)
         q = ",".join("?" * len(r))
         upd = ",".join(f"{k}=excluded.{k}" for k in r if k != "id")
-        self.db.execute(f"INSERT INTO photos({cols},active) VALUES({q},1) "
-                        f"ON CONFLICT(id) DO UPDATE SET {upd}, active=1", list(r.values()))
+        self.db.execute(f"INSERT INTO photos({cols}) VALUES({q}) ON CONFLICT(id) DO UPDATE SET {upd}", list(r.values()))
 
     def move_photo(self, pid: str, path: str, mtime: float) -> None:
         self.db.execute("UPDATE photos SET path=?, mtime=? WHERE id=?", (path, mtime, pid))
 
+    def file_changed(self, pid: str, size: int, mtime: float) -> None:
+        self.db.execute("UPDATE photos SET size=?, mtime=? WHERE id=?", (size, mtime, pid))
+
+    def set_active(self, ids: Iterable[str], active: bool) -> None:
+        self.db.executemany("UPDATE photos SET active=? WHERE id=?", [(int(active), i) for i in ids])
+
     def deactivate_others(self, ids: Iterable[str]) -> None:
         """Photos that are not among ids any more (deleted or moved away) no longer count."""
         gone = {r["id"] for r in self.db.execute("SELECT id FROM photos WHERE active=1")} - set(ids)
-        self.db.executemany("UPDATE photos SET active=0 WHERE id=?", [(i,) for i in gone])
+        self.set_active(gone, False)
 
     def photos(self, active_only: bool = True) -> list[sqlite3.Row]:
         q = "SELECT * FROM photos" + (" WHERE active=1" if active_only else "") + " ORDER BY taken, path"

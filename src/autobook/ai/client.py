@@ -53,11 +53,16 @@ BATCH_DONE = {"completed", "failed", "expired", "cancelled"}
 _EFFORT_COST = {"none": 0.3, "low": 0.5, "medium": 0.7, "high": 1.0, "xhigh": 2.0, "max": 3.9}
 
 
+def estimate_scoring(n_photos: int, effort: str = "high") -> float:
+    """Rough cost (USD) of the AI looking at photos."""
+    return 0.00011 * n_photos * _EFFORT_COST.get(effort, 1.0)
+
+
 def estimate_book(n_photos: int, n_chapters: int, effort: str = "high", parallel: int = 8,
                   score: bool = True) -> dict:
     """Rough cost (USD) and duration (minutes) of an AI selection, for the browser's confirmation."""
     f = _EFFORT_COST.get(effort, 1.0)
-    usd = ((0.00011 * n_photos if score else 0.0) + 0.02 * n_chapters + 0.01) * f
+    usd = (estimate_scoring(n_photos, effort) if score else 0.0) + (0.02 * n_chapters + 0.01) * f
     calls = math.ceil(n_photos * 0.85 / 30) if score else 0
     minutes = (math.ceil(calls / parallel) * 0.6 + math.ceil(n_chapters * 1.5 / parallel) * 1.5 + 0.3) * f
     return {"usd": round(usd, 2), "minutes": max(1, round(minutes))}

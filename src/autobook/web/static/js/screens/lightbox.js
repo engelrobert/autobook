@@ -7,11 +7,12 @@ import { sizeButtons } from "../photos.js";
 import { clock, getLang, t, weekday } from "../i18n.js";
 import * as P from "../plan.js";
 
-let S = null;  // { B, ids, index, mode: book | alt | opener, chapter, back, sibs }
+let S = null;  // { B, ids, index, mode: book | alt | opener | tick, chapter, ticks, back, sibs }
 
-export function openLightbox(B, { ids, index = 0, mode = "book", chapter }) {
+// ticks (mode tick): { has(id), set(id, on) }, for choosing photos that are not in the book yet
+export function openLightbox(B, { ids, index = 0, mode = "book", chapter = null, ticks = null }) {
   closeLightbox();
-  S = { B, ids: [...ids], index: Math.max(0, index), mode, chapter, back: document.activeElement, sibs: {} };
+  S = { B, ids: [...ids], index: Math.max(0, index), mode, chapter, ticks, back: document.activeElement, sibs: {} };
   S.onKey = e => {
     if (e.target && e.target.tagName === "SELECT") return;
     if (e.key === "Escape") closeLightbox();
@@ -93,6 +94,10 @@ function actions() {
   } else if (mode === "alt") {
     out.push(action("plus", t("act.add"), t("lb.addSub"),
       () => { P.change(t("done.added"), pl => P.addPhoto(pl, B, S.chapter, id)); dropCurrent(); }));
+  } else if (mode === "tick") {
+    const on = S.ticks.has(id);
+    out.push(action("check", t(on ? "add.isTicked" : "add.tick"), t(on ? "add.untick" : "add.tickSub"),
+      () => { S.ticks.set(id, !on); draw(); }, { on }));
   } else if (mode === "opener") {
     out.push(action("chapter", t("lb.openerBack"), t("lb.openerBackSub"),
       () => { P.change(t("done.openerBack"), pl => P.openerBack(pl, B, S.chapter)); closeLightbox(); }));
@@ -115,11 +120,11 @@ async function siblings(strip, id) {
     strip.replaceChildren(el("span", { class: "lb-sib-title" }, t("lb.noSiblings")));
     return;
   }
-  const canSwap = S.mode !== "alt";
+  const canSwap = S.mode === "book" || S.mode === "opener";
   strip.replaceChildren(
     el("span", { class: "lb-sib-title" }, t("lb.siblings"), canSwap ? el("span", { class: "soft" }, ` – ${t("lb.siblingsHint")}`) : null),
     el("div", { class: "lb-sib-row" },
-      el("span", { class: "lb-sib on" }, el("img", { src: thumbUrl(B.name, id), alt: "" }), el("span", { class: "lb-sib-tag" }, t("lb.inBook"))),
+      el("span", { class: "lb-sib on" }, el("img", { src: thumbUrl(B.name, id), alt: "" }), S.mode === "tick" ? null : el("span", { class: "lb-sib-tag" }, t("lb.inBook"))),
       list.map(s => el("button", { class: "lb-sib", "aria-label": t("lb.takeThis"), disabled: !canSwap, onclick: () => {
         P.change(t("done.swapped"), pl => P.swap(pl, B, id, s.id));
         S.sibs[s.id] = [{ ...s, id }, ...list.filter(x => x.id !== s.id)];  // the old shot is now a sibling
@@ -134,7 +139,7 @@ function draw() {
   const id = S.ids[S.index];
   const ch = P.chapterById(B.plan, S.chapter);
   const m = B.photos[id] || {};
-  const where = mode === "alt" ? t("lb.altCount", { i: S.index + 1, n: S.ids.length })
+  const where = mode === "alt" || mode === "tick" ? t("lb.altCount", { i: S.index + 1, n: S.ids.length })
     : mode === "opener" ? t("sel.opener") : t("lb.count", { i: S.index + 1, n: S.ids.length });
   const strip = el("div", { class: "lb-sibs" });
   const nav = S.ids.length > 1;

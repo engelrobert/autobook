@@ -84,6 +84,10 @@ It speaks German and English (switch at the top right; a new language is one mor
      must-have favourites or photos you put in or took out yourself.
    - **Fotos hinzufügen** under a chapter shows every photo of its days (or of the whole trip), marked when
      it is in the book, a favourite, blurry or like one in the book; tick several and add them at once.
+   - **Neue Fotos holen**: for photos that turned up later, in the book's own folder or in another one.
+     autobook looks only at the new files, sorts them into the chapters by their time (days of their own can
+     become a new chapter) and ticks what suits the book. You decide what goes in; the rest of your
+     selection stays as it is, and *Rückgängig* takes them out again. A folder you add has to stay where it is.
 4. **Book**: the laid-out pages as spreads. After a change only the pages concerned are worked out and drawn
    again (a few seconds); all others stay exactly as they are. Click a photo on a page to swap, resize or
    remove it, or to choose its cut: drag the photo inside its space (or use the arrow keys) to decide which

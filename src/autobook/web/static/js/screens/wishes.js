@@ -67,15 +67,18 @@ async function lookAgain(B) {
 }
 
 // Photos the scan left out, and why: a photo that is missing in the book should not be a riddle
-function skippedNote(B) {
-  const list = B.skipped || [];
-  if (!list.length) return null;
+export function skippedList(list) {
+  if (!list?.length) return null;
   const n = list.reduce((sum, s) => sum + s.n, 0);
-  return el("section", { class: "card note skipped" },
-    el("strong", {}, t("skipped.title", { n, nf: num(n) })),
+  return [el("strong", {}, t("skipped.title", { n, nf: num(n) })),
     list.map(s => el("div", { class: "col" }, el("span", {}, t(`skipped.${s.why}`, { n: s.n, nf: num(s.n) })),
       el("details", {}, el("summary", {}, t("skipped.which")),
-        el("p", { class: "small" }, s.files.join(", "), s.n > s.files.length ? ` ${t("skipped.more", { n: s.n - s.files.length })}` : "")))),
+        el("p", { class: "small" }, s.files.join(", "), s.n > s.files.length ? ` ${t("skipped.more", { n: s.n - s.files.length })}` : ""))))];
+}
+
+function skippedNote(B) {
+  if (!(B.skipped || []).length) return null;
+  return el("section", { class: "card note skipped" }, skippedList(B.skipped),
     B.plan ? null : el("div", { class: "row" }, el("button", { class: "btn small ghost", onclick: () => lookAgain(B) }, t("skipped.again"))));
 }
 

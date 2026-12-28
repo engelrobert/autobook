@@ -931,7 +931,9 @@ def _update(plan, work, profile, fb, project_dir, progress, guides: bool | None 
     if not work.manifest.exists():
         raise ExportConflict("project exists but export_manifest.json is missing; use --fresh")
     old = json.loads(work.manifest.read_text(encoding="utf-8"))
-    if {c["id"] for c in old["chapters"]} != {c.id for c in plan.chapters}:  # a new order alone is fine
+    untouched = old.get("project_sha") == project_sha(project_dir)
+    new_chapters = {c["id"] for c in old["chapters"]} != {c.id for c in plan.chapters}  # a new order alone is fine
+    if new_chapters and not untouched:
         raise ExportConflict("the chapter structure changed; re-export with --fresh "
                              "(manual layout edits in Fotobuch will be lost)")
     if old.get("profile") != profile.name and not _same_pages(old.get("profile", ""), profile):
@@ -941,15 +943,16 @@ def _update(plan, work, profile, fb, project_dir, progress, guides: bool | None 
         raise ExportConflict("the book gained or lost its cover photo; use --fresh")
     new_ids = {p.id for p in plan.all_photos() if p.layout != "spread"}
     changes = len(new_ids ^ set(old["photos"]))
-    untouched = old.get("project_sha") == project_sha(project_dir)
-    if untouched and changes > max(BIG_CHANGE_MIN, BIG_CHANGE_SHARE * len(new_ids)):
-        # nothing to keep and a lot to change: a new layout is faster and better balanced
+    if untouched and (new_chapters or changes > max(BIG_CHANGE_MIN, BIG_CHANGE_SHARE * len(new_ids))):
+        # nothing done by hand to lose and a lot to change: a new layout is faster and better balanced. Chapters
+        # with the same photos keep their pages
         if guides is None:
             guides = bool(read_state(project_dir)["config"].get("preview", {}).get("show_borders", False))
         _need_all(plan, work)
         remove_tree(project_dir)
         r = _fresh(plan, work, profile, fb, project_dir, progress, guides, laid_out="exactly")
-        r.warnings.insert(0, f"{changes} photos changed and the layout had no manual edits: laid out from scratch")
+        what = "the chapters changed" if new_chapters else f"{changes} photos changed"
+        r.warnings.insert(0, f"{what} and the layout had no manual edits: laid out from scratch")
         return r
     groups = {c["id"]: c["group"] for c in old["chapters"]}
     old_photos: dict[str, dict] = old["photos"]
@@ -1029,7 +1032,8 @@ def _update(plan, work, profile, fb, project_dir, progress, guides: bool | None 
         old.update(done.manifest)
         old["photos"] = photos
         old["chapters"] = [{"id": ch.id, "group": groups[ch.id]} for ch in plan.chapters]
-        old["project_sha"] = project_sha(project_dir)
+        # edited in Fotobuch once: that stays known until a fresh layout, or a later update would throw it away
+        old["project_sha"] = project_sha(project_dir) if untouched else None
         write_json(work.manifest, old, indent=2)
         warnings.insert(0, f"update: {len(added)} added, {len(removed)} removed")
         return ExportResult(project_dir, done.pdf, done.pages, warnings, "update", done.blank)
@@ -1064,6 +1068,6 @@ def fix_dividers(work: Work, fb: Fotobuch | None = None) -> list[str]:
     `fotobuch rebuild --all`: an update lays out the pages again and keeps the rest."""
     warnings = export(BookPlan.load(work.plan), work, fb=fb).warnings
     manifest = json.loads(work.manifest.read_text(encoding="utf-8"))
-    manifest["project_sha"] = None  # edited in Fotobuch: the next big change patches instead of starting over
+    manifest["project_sha"] = None  # edited in Fotobuch: big changes patch instead of starting over
     write_json(work.manifest, manifest, indent=2)
     return warnings

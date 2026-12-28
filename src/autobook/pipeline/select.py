@@ -78,6 +78,40 @@ def pick_mixed(cands: list[dict], k: int, k_place: int | None) -> tuple[list[dic
     return sel, sorted((p for p in cands if p["id"] not in ids), key=lambda p: -p["final"])
 
 
+def favourites_mode(brief: Brief) -> str:
+    """How the favourites count; "ignore" when none are marked."""
+    return brief.favourites_mode if brief.favourite_markers else "ignore"
+
+
+def mark(photos: list[dict], brief: Brief, roots: list[str], blur: set[str]) -> None:
+    """What is known about each photo without AI: blurry, its local score, its favourite level."""
+    markers = brief.favourite_markers if favourites_mode(brief) != "ignore" else []
+    for p in photos:
+        p["blur"] = p["id"] in blur
+        p["local"] = p.get("local_score") or 0.0
+        p["fav"] = fav_level(p["path"], roots, markers)
+
+
+def judge(photos: list[dict], ai_scores: dict[str, dict], brief: Brief) -> None:
+    """The final score of marked photos, with the AI's judgement where there is one."""
+    for p in photos:
+        p["ai"] = ai_scores.get(p["id"])
+        flags = set((p["ai"] or {}).get("flags", []))
+        if p["ai"] is not None:  # the model looked at the photo: its judgement replaces the blur detector
+            p["blur"] = "blurry" in flags
+        if "screenshot" in flags or "document" in flags:
+            p["screenshot"] = 1
+        p["final"] = final_score(p["local"], p["ai"], brief.priorities)
+        if favourites_mode(brief) == "best" and p["fav"] > 1:  # "the best of the favourites": higher marks win close calls
+            p["final"] = round(p["final"] + BEST_LEVEL_BONUS * (p["fav"] - 1), 4)
+
+
+def theme_of(p: dict) -> str | None:
+    """The theme of a photo by its main AI tag; None without tags."""
+    tags = (p.get("ai") or {}).get("tags") or []
+    return THEMES.get(tags[0], "moments") if tags else None
+
+
 def merge_similar(photos: list[dict]) -> int:
     """Join duplicate groups the AI marked as nearly the same picture (`similar_to`).
 
@@ -125,9 +159,7 @@ def theme_chapters(photos: list[dict], min_photos: int = 8) -> list[dict]:
     """Chapters by the photos' primary AI tag; small themes are pooled into 'moments'."""
     groups: dict[str, list[dict]] = {}
     for p in photos:
-        tags = (p.get("ai") or {}).get("tags") or []
-        theme = THEMES.get(tags[0], "moments") if tags else "moments"
-        groups.setdefault(theme, []).append(p)
+        groups.setdefault(theme_of(p) or "moments", []).append(p)
     for t in [t for t, ps in groups.items() if len(ps) < min_photos and t != "moments"]:
         groups.setdefault("moments", []).extend(groups.pop(t))
     out = []
@@ -208,12 +240,8 @@ def _build(cat: Catalog, work: Work, brief: Brief, ai, profile: str, batch, prog
     excluded = set(brief.excluded_event_ids)
     rejected = [Rejected(id=p["id"], reason="excluded_event") for p in photos if p["event_id"] in excluded]
     photos = [p for p in photos if p["event_id"] not in excluded]
-    mode = brief.favourites_mode if brief.favourite_markers else "ignore"
-    markers = brief.favourite_markers if mode != "ignore" else []
-    for p in photos:
-        p["blur"] = p["id"] in blur
-        p["local"] = p.get("local_score") or 0.0
-        p["fav"] = fav_level(p["path"], roots, markers)
+    mode = favourites_mode(brief)
+    mark(photos, brief, roots, blur)
 
     # 1. AI scoring (optional; not needed when the book is exactly the favourites; only the
     # favourites compete when the AI picks the best of them)
@@ -225,16 +253,7 @@ def _build(cat: Catalog, work: Work, brief: Brief, ai, profile: str, batch, prog
         progress("score", 0, 1)
         ai_scores = score_photos(ai, work, events, [p for p in photos if p["fav"] or mode != "best"],
                                  priorities=brief.priorities, batch=batch, progress=progress)
-    for p in photos:
-        p["ai"] = ai_scores.get(p["id"])
-        flags = set((p["ai"] or {}).get("flags", []))
-        if p["ai"] is not None:  # the model looked at the photo: its judgement replaces the blur detector
-            p["blur"] = "blurry" in flags
-        if "screenshot" in flags or "document" in flags:
-            p["screenshot"] = 1
-        p["final"] = final_score(p["local"], p["ai"], brief.priorities)
-        if mode == "best" and p["fav"] > 1:  # "the best of the favourites": higher marks win close calls
-            p["final"] = round(p["final"] + BEST_LEVEL_BONUS * (p["fav"] - 1), 4)
+    judge(photos, ai_scores, brief)
     merge_similar(photos)
     # who competes: with AI only photos it has judged (the rest are 3rd+ shots of a burst whose best
     # shots were judged; their offline score is on another scale) plus the favourites

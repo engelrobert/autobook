@@ -1,4 +1,5 @@
-// "Where are the photos now?": choose the folder the photos of a book were moved to.
+// Choose a folder in a dialog: "Where are the photos now?" for a book whose photos were moved, and the
+// folder new photos come from.
 
 import { api, bookApi, enc, poll } from "./api.js";
 import { el, icon } from "./dom.js";
@@ -6,6 +7,24 @@ import { num, t } from "./i18n.js";
 
 // Resolves with the answer {found, gone} once the photos were found again, or null when closed.
 export function findFolder(book, was) {
+  const parent = was ? was.replace(/[\\/][^\\/]+[\\/]*$/, "") || null : null;
+  return folderDialog({ title: t("move.title"), lead: t("move.lead"), take: t("move.take"), start: parent, use: async (folder, say) => {
+    say(t("new.scanning"));
+    const { job } = await api("POST", bookApi(book, "move"), { folder });
+    const r = await poll(job, j => { if (j.total) say(t("move.looking", { done: num(j.done), total: num(j.total) })); });
+    if (r.ok) return r;
+    say(t(r.found || r.gone === 1 ? "move.wrong" : "move.none", { n: r.gone, found: num(r.found), gone: num(r.gone) }), true);
+    return null;
+  } });
+}
+
+// Resolves with the chosen folder, or null when closed.
+export const pickFolder = start => folderDialog({ title: t("add.folderTitle"), lead: t("add.folderLead"), take: t("add.folderTake"),
+  start, use: folder => folder });
+
+// use(folder, say) does something with the chosen folder; what it answers is the result, and nothing keeps the
+// dialog open. While it works nothing can be pressed.
+function folderDialog({ title, lead, take: takeLabel, start, use }) {
   return new Promise(resolve => {
     document.querySelector(".modal-back")?.remove();
     let here = null, busy = false;
@@ -14,7 +33,7 @@ export function findFolder(book, was) {
     const up = el("button", { class: "btn small ghost", onclick: () => go(here.parent !== here.path ? here.parent : null) },
       icon("left", 18), t("new.back"));
     const msg = el("p", { class: "key-msg", role: "status" });
-    const take = el("button", { class: "btn primary", onclick: () => look(here.path) }, icon("check", 20), t("move.take"));
+    const take = el("button", { class: "btn primary", onclick: () => choose(here.path) }, icon("check", 20), takeLabel);
     const close = answer => {
       if (busy) return;
       document.removeEventListener("keydown", keys);
@@ -23,8 +42,8 @@ export function findFolder(book, was) {
     };
     const keys = e => { if (e.key === "Escape") close(); };
     const back = el("div", { class: "modal-back", onclick: e => { if (e.target === back) close(); } },
-      el("div", { class: "modal card wide-modal", role: "dialog", "aria-modal": "true", "aria-label": t("move.title") },
-        el("h2", {}, t("move.title")), el("p", {}, t("move.lead")),
+      el("div", { class: "modal card wide-modal", role: "dialog", "aria-modal": "true", "aria-label": title },
+        el("h2", {}, title), el("p", {}, lead),
         el("div", { class: "row tight" }, up, place), list, msg,
         el("div", { class: "row between" }, el("button", { class: "btn ghost", onclick: () => close() }, t("key.close")), take)));
 
@@ -36,8 +55,7 @@ export function findFolder(book, was) {
         throw new Error("no folders");
       }
       const dirs = here.path ? here.dirs : here.roots.map(r => ({ path: r.path, label: r.path }));
-      msg.className = "key-msg";
-      msg.textContent = "";
+      say("");
       place.replaceChildren(icon("folder", 20, { width: 1.8 }), here.path || t("new.start"));
       up.disabled = !here.path;
       take.disabled = !here.path;
@@ -48,29 +66,23 @@ export function findFolder(book, was) {
       if (!dirs.length) list.append(el("p", { class: "muted" }, t(here.photos_here ? "new.onlyPhotosHere" : "new.emptyFolder")));
     }
 
-    async function look(folder) {
+    const say = (text, error = false) => { msg.textContent = text; msg.className = "key-msg" + (error ? " error" : ""); };
+
+    async function choose(folder) {
       busy = take.disabled = up.disabled = true;
-      msg.className = "key-msg";
-      msg.textContent = t("new.scanning");
-      let r = null;
+      let answer = null;
       try {
-        const { job } = await api("POST", bookApi(book, "move"), { folder });
-        r = await poll(job, j => { if (j.total) msg.textContent = t("move.looking", { done: num(j.done), total: num(j.total) }); });
+        answer = await use(folder, say);
       } catch (e) {
-        msg.textContent = t("err.short", { msg: e.message });
-        msg.classList.add("error");
+        say(t("err.short", { msg: e.message }), true);
       }
       busy = take.disabled = up.disabled = false;
-      if (r?.ok) return close(r);
-      if (r) {
-        msg.textContent = t(r.found || r.gone === 1 ? "move.wrong" : "move.none", { n: r.gone, found: num(r.found), gone: num(r.gone) });
-        msg.classList.add("error");
-      }
+      if (answer) close(answer);
     }
 
     document.addEventListener("keydown", keys);
     document.body.append(back);
     take.focus();
-    go(was ? was.replace(/[\\/][^\\/]+[\\/]*$/, "") || null : null).catch(() => close());
+    go(start || null).catch(() => close());
   });
 }

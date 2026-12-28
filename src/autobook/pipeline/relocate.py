@@ -58,12 +58,23 @@ def relocate(work: Work, folder: Path, progress: Callable[[str, int, int], None]
             cat.move_photo(pid, str(path), os.stat(long_path(path)).st_mtime)
         cat.kv_set("roots", roots)
         cat.commit()
-        paths = {r["id"]: r["path"] for r in cat.photos(active_only=False)}
     finally:
         cat.close()
     marker = work.root / MARKER
     if marker.exists():
         write_text(marker, roots[0])
+    follow_paths(work)
+    log.info("%s: %d of %d photos found again in %s", work.root.name, len(found), len(gone), folder)
+    return {"ok": True, "found": len(found), "gone": len(gone)}
+
+
+def follow_paths(work: Work) -> None:
+    """The plan, and the versions Undo can go back to, name the photos' files as the catalog does now."""
+    cat = Catalog(work.catalog)
+    try:
+        paths = {r["id"]: r["path"] for r in cat.photos(active_only=False)}
+    finally:
+        cat.close()
 
     def with_new_paths(plan: BookPlan) -> BookPlan:
         for p in plan.all_photos():
@@ -75,8 +86,6 @@ def relocate(work: Work, folder: Path, progress: Callable[[str, int, int], None]
         at = work.plan.stat()
         with_new_paths(BookPlan.load(work.plan)).save(work.plan)
         os.utime(work.plan, ns=(at.st_atime_ns, at.st_mtime_ns))  # the pages are still up to date
-    log.info("%s: %d of %d photos found again in %s", work.root.name, len(found), len(gone), folder)
-    return {"ok": True, "found": len(found), "gone": len(gone)}
 
 
 def _find(row: dict, files: list[Path], ids: dict[Path, str]) -> Path | None:

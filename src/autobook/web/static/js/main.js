@@ -1,6 +1,6 @@
 // autobook browser app — vanilla JS modules, no build step.
 // Routes: #/ my books · #/new choose a folder · #/b/<book>/<step> with step = wishes | making |
-// selection | book | print | gold (favourites test).
+// selection | book | print | add (new photos) | gold (favourites test).
 
 import { G, api, bookApi, bookUrl, loadBook } from "./api.js";
 import { keyDialog, updateNotice } from "./appinfo.js";
@@ -13,13 +13,14 @@ import { making } from "./screens/making.js";
 import { selection } from "./screens/selection.js";
 import { bookStep } from "./screens/book.js";
 import { printStep } from "./screens/print.js";
+import { add } from "./screens/add.js";
 import { gold } from "./screens/gold.js";
 import { damaged } from "./screens/damaged.js";
 import * as P from "./plan.js";
 import { closeLightbox } from "./screens/lightbox.js";
 
 const STEPS = ["photos", "wishes", "selection", "book", "print"];
-const STEP_OF = { new: 0, wishes: 1, making: 2, selection: 2, book: 3, print: 4 };
+const STEP_OF = { new: 0, wishes: 1, making: 2, selection: 2, add: 2, book: 3, print: 4 };
 const LEGACY = { setup: "wishes", review: "selection", pages: "book" };  // links from older versions
 
 // Screens register a hook to finish their work (e.g. a pending save) before the page changes.
@@ -54,7 +55,7 @@ async function route() {
     }
     const step = LEGACY[parts[2]] || parts[2] || defaultStep(B);
     header(B, step);
-    const screens = { wishes, making, selection, book: bookStep, print: printStep, gold };
+    const screens = { wishes, making, selection, book: bookStep, print: printStep, add, gold };
     return (screens[step] || wishes)(B);
   }
   if (parts[0] === "new") {
@@ -67,6 +68,7 @@ async function route() {
 
 export function defaultStep(B) {
   if (B.job && (B.job.kind === "select" || B.job.kind === "scan")) return "making";
+  if (B.job && B.job.kind === "add") return "add";
   if (!B.plan) return "wishes";
   const s = B.info.state;
   return s === "printed" ? "print" : s === "exported" ? "book" : "selection";
@@ -84,7 +86,7 @@ function stepNav(B, current) {
   return el("nav", { class: "steps", "aria-label": t("nav.steps") }, STEPS.map((key, i) => {
     const label = t(`step.${key}`);
     const done = B ? i < cur || (i === 0 && cur > 0) : false;
-    const href = B && i > 0 && stepAvailable(B, i) && i !== cur ? bookUrl(B.name, key) : null;
+    const href = B && i > 0 && stepAvailable(B, i) && (i !== cur || current === "add") ? bookUrl(B.name, key) : null;
     const badge = done ? el("span", { class: "step-dot done" }, icon("check", 16, { color: "#fff", width: 3 }))
       : el("span", { class: "step-dot" + (i === cur ? " current" : "") }, String(i + 1));
     const cls = "step" + (i === cur ? " current" : done ? " done" : "") + (href ? "" : " off");
@@ -96,6 +98,7 @@ function stepNav(B, current) {
 function moreMenu(B) {
   const items = B ? [
     { icon: "home", label: t("more.books"), href: "#/" },
+    B.plan && { icon: "plus", label: t("add.menu"), href: bookUrl(B.name, "add") },
     B.exported && { icon: "file", label: t("more.preview"), href: bookApi(B.name, "pdf"), target: "_blank" },
     B.exported && { icon: "folder", label: t("more.folder"),
       onclick: () => api("POST", bookApi(B.name, "open-folder")).catch(() => {}) },

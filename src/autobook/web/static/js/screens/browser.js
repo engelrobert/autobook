@@ -2,7 +2,7 @@
 // what autobook knows about each one. Tap photos to tick them, then add them all at once.
 // "Foto austauschen": the same in a window, for choosing the one photo that takes another one's place.
 
-import { thumbUrl } from "../api.js";
+import { bookUrl, thumbUrl } from "../api.js";
 import { el, icon } from "../dom.js";
 import { num, t, weekday } from "../i18n.js";
 import * as P from "../plan.js";
@@ -89,7 +89,8 @@ export function photoBrowser(B, c, { onClose, swapFor = null, onPick = null, ful
       list.length > S.limit ? el("button", { class: "btn ghost", onclick: () => { S.limit += PAGE; draw(); } },
         t("browse.more", { n: num(list.length - S.limit) })) : null,
       el("div", { class: "browse-bar" },
-        swapFor ? swapPreview(B, swapFor, [...S.picked][0]) : el("span", { class: "muted" }, t("browse.count", { n: list.length })),
+        swapFor ? swapPreview(B, swapFor, [...S.picked][0]) : el("span", { class: "muted" }, t("browse.count", { n: list.length }), " · ",
+          el("a", { class: "link", href: bookUrl(B.name, "add") }, t("add.missing"))),
         el("button", { class: "btn ghost", onclick: onClose }, t("browse.close")),
         swapFor ? el("button", { class: "btn primary", disabled: !n, onclick: () => onPick([...S.picked][0]) },
           icon("swap", 20), t(book.has([...S.picked][0]) ? "swap.exchange" : "swap.take")) : el("button", { class: "btn primary", disabled: !n, onclick: () => {

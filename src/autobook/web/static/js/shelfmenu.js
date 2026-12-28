@@ -12,6 +12,7 @@ export function shelfMenu(b) {
     "aria-haspopup": "menu", onclick: e => {
       e.stopPropagation();
       popup(btn, b.job ? [{ note: t("shelf.busy") }] : [
+        ["planned", "exported", "printed"].includes(b.state) && { icon: "plus", label: t("add.menu"), href: bookUrl(b.name, "add") },
         b.state !== "damaged" && { icon: "pencil", label: t("rename.menu"), onclick: () => renameDialog(b) },
         !["damaged", "new"].includes(b.state) && { icon: "copy", label: t("copy.menu"), onclick: () => copyDialog(b) },
         { icon: "trash", label: t("delete.menu"), danger: true, onclick: () => deleteDialog(b) },

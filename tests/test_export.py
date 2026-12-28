@@ -136,8 +136,8 @@ def test_export_release_update_and_fix(work_copy, monkeypatch):
         idx = next(i for i, p in enumerate(data["layout"]) if str(p["photos"][0]) == f"{GEN_GROUP}/ab_div_{c['id']}.jpg")
         assert str(data["layout"][idx + 1]["photos"][0]).startswith(c["group"] + "/")
 
-    # bigger changes: patched page by page if the layout was edited by hand (fix_dividers saved it),
-    # laid out from scratch if nobody touched it since the last export
+    # bigger changes: patched page by page if the layout was edited by hand (fix_dividers saved it), however many
+    # updates ago that was; laid out from scratch if nobody touched it since the last fresh layout
     import autobook.export.fotobuch as fbx
     monkeypatch.setattr(fbx, "BIG_CHANGE_MIN", 2)
     monkeypatch.setattr(fbx, "BIG_CHANGE_SHARE", 0.0)
@@ -157,6 +157,9 @@ def test_export_release_update_and_fix(work_copy, monkeypatch):
     m = json.loads(work_copy.manifest.read_text())
     assert all(m["photos"][p.id]["fid"] in placed for c in plan.chapters for p in c.photos)
     swap(2)
+    assert export(plan, work_copy).mode == "update"
+    export(plan, work_copy, fresh=True, guides=True)
+    swap(2)
     r5 = export(plan, work_copy)
     assert r5.mode == "fresh" and "laid out from scratch" in r5.warnings[0]
     assert load_state(r5.project_dir)["config"]["preview"]["show_borders"] is True  # guides kept
@@ -165,7 +168,7 @@ def test_export_release_update_and_fix(work_copy, monkeypatch):
 @requires_fotobuch
 @pytest.mark.fotobuch
 def test_chapters_moved_by_hand_are_an_update_not_a_conflict(work_copy):
-    from autobook.export.fotobuch import ExportConflict
+    from autobook.export.fotobuch import PROJECT, ExportConflict
 
     plan = build_plan(work_copy, Brief(target_photos=30, language="de"), profile="square-21")
     assert len(plan.chapters) >= 3
@@ -190,9 +193,17 @@ def test_chapters_moved_by_hand_are_an_update_not_a_conflict(work_copy):
     assert all(any({str(x) for x in p["photos"]} == set(pg) for p in lay) for pg in pages)
     assert divs[-1] < first(pages[0][0]) < first(pages[1][0])
 
-    plan.chapters = plan.chapters[:-1]  # a chapter less: that still needs a new layout
+    with open(r.project_dir / f"{PROJECT}.yaml", "a", encoding="utf-8") as f:  # edited in the Fotobuch program
+        f.write("\n# by hand\n")
+    b = max(plan.chapters, key=lambda ch: len(ch.photos))
+    b.photos, b.pages = b.photos[:-1], None
+    assert export(plan, work_copy).mode == "update"  # keeps what was done there
+    plan.chapters = plan.chapters[:-1]  # a chapter less needs a new layout: never without asking, also not now
     with pytest.raises(ExportConflict):
         export(plan, work_copy)
+    export(plan, work_copy, fresh=True)
+    plan.chapters = plan.chapters[:-1]  # nothing done by hand any more
+    assert export(plan, work_copy).mode == "fresh"
 
 
 

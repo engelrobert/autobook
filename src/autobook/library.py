@@ -91,11 +91,18 @@ def list_books(library: Path) -> dict[str, Work]:
     return books
 
 
-def photo_folders(work: Work) -> list[Path]:
-    """Where the photos of a book are: the folder it was made from, or those of `autobook scan`."""
+def made_from(work: Work) -> list[Path]:
+    """The folder a book was made from, or those of `autobook scan`."""
     marker = work.root / MARKER
-    if marker.exists():
-        return [Path(marker.read_text(encoding="utf-8").strip())]
+    return [Path(marker.read_text(encoding="utf-8").strip())] if marker.exists() else _roots(work)
+
+
+def photo_folders(work: Work) -> list[Path]:
+    """Where the photos of a book are: the folder it was made from, and those that photos were added from."""
+    return [*made_from(work)[:1], *_roots(work)[1:]]
+
+
+def _roots(work: Work) -> list[Path]:
     if not work.catalog.exists():
         return []
     try:

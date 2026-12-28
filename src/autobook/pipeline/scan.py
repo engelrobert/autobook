@@ -43,8 +43,12 @@ def _each(fn: Callable, items: Iterable, workers: int) -> Iterator:
             ex.shutdown(wait=False, cancel_futures=True)
 
 
+def _workers() -> int:
+    return min(8, (os.cpu_count() or 2))
+
+
 @contextmanager
-def _saving(cat: Catalog) -> Iterator[Callable[[int], None]]:
+def saving(cat: Catalog) -> Iterator[Callable[[int], None]]:
     """Results per photo stand on their own: they are saved every few photos, and also when the scan stops."""
     try:
         yield lambda i: cat.commit() if i % SAVE_EVERY == 0 else None
@@ -66,11 +70,42 @@ def run_scan(roots: list[Path], work: Work, *, progress: Progress = _noop,
 
 def _scan(cat: Catalog, roots: list[Path], work: Work, progress: Progress, workers: int | None) -> dict:
     found = walk([Path(r) for r in roots], exclude=[work.root])
-    workers = workers or min(8, (os.cpu_count() or 2))
     total = len(found.files)
     errors: list[tuple[str, str]] = [(str(p), why) for p, why in found.skipped]
 
-    # 1. metadata + content hash (skip files whose path/size/mtime did not change)
+    # 1. metadata + content hash
+    metas: dict[str, PhotoMeta] = {}
+    with saving(cat) as saved:
+        for i, res in enumerate(read_photos(cat, found.files, workers), 1):
+            if isinstance(res, tuple):
+                errors.append(res)
+            elif res.id in metas:  # identical file in two places: keep the first path
+                errors.append((res.path, f"duplicate of {metas[res.id].path}"))
+            else:
+                metas[res.id] = res
+                cat.upsert_photo(res)
+            saved(i)
+            progress("metadata", i, total)
+    cat.deactivate_others(metas)
+    cat.commit()
+
+    # 2. thumbnails + image analysis
+    errors += analyse_photos(cat, work, list(metas.values()), progress, workers)
+
+    # 3. events, places, duplicates, local scores (always recomputed: cheap)
+    photos = [p for p in cat.joined() if p.get("phash")]
+    events = name_events(describe_events(split_events(photos)))
+    settle(cat, photos, events, [str(Path(r).resolve()) for r in roots], errors)
+    cat.commit()
+
+    summary = build_summary(cat, events, len(photos), errors)
+    write_json(work.summary, summary, indent=2)
+    return summary
+
+
+def read_photos(cat: Catalog, files: list[Path], workers: int | None = None) -> Iterator[PhotoMeta | tuple[str, str]]:
+    """Metadata and content hash of each file, in order, or (path, why it cannot be read). Files whose path, size
+    and time are in the catalog are not read again."""
     fields = list(PhotoMeta.__dataclass_fields__)
     known = {(r["path"], r["size"], r["mtime"]): PhotoMeta(**{k: r[k] for k in fields})
              for r in cat.photos(active_only=False)}
@@ -88,25 +123,17 @@ def _scan(cat: Catalog, roots: list[Path], work: Work, progress: Progress, worke
             log.warning("left out: %s", p, exc_info=True)
             return (str(p), f"{type(e).__name__}: {e}")
 
-    metas: dict[str, PhotoMeta] = {}
-    with _saving(cat) as saved:
-        for i, res in enumerate(_each(meta_job, found.files, workers), 1):
-            if isinstance(res, tuple):
-                errors.append(res)
-            elif res.id in metas:  # identical file in two places: keep the first path
-                errors.append((res.path, f"duplicate of {metas[res.id].path}"))
-            else:
-                metas[res.id] = res
-                cat.upsert_photo(res)
-            saved(i)
-            progress("metadata", i, total)
-    cat.deactivate_others(metas)
-    cat.commit()
+    return _each(meta_job, files, workers or _workers())
 
-    # 2. thumbnails + image analysis (only for photos without analysis)
-    done_analysis = cat.analysis()
-    todo = [m for m in metas.values() if m.id not in done_analysis or done_analysis[m.id]["phash"] is None]
+
+def analyse_photos(cat: Catalog, work: Work, metas: list[PhotoMeta], progress: Progress,
+                   workers: int | None = None) -> list[tuple[str, str]]:
+    """Thumbnails and image analysis for the photos that have none yet. Returns [(path, why)] for those that failed."""
+    done = cat.analysis()
+    todo = [m for m in metas if m.id not in done or done[m.id]["phash"] is None]
+    path_of = {m.id: m.path for m in todo}
     one_big = threading.Lock()
+    errors: list[tuple[str, str]] = []
 
     def analysis_job(m: PhotoMeta) -> tuple[str, dict] | tuple[str, str]:
         try:
@@ -116,19 +143,19 @@ def _scan(cat: Catalog, roots: list[Path], work: Work, progress: Progress, worke
         except Exception as e:  # corrupt files must not stop a 1000-photo scan
             return m.id, f"analysis failed: {e}"
 
-    with _saving(cat) as saved:
-        for i, (pid, res) in enumerate(_each(analysis_job, todo, workers), 1):
+    with saving(cat) as saved:
+        for i, (pid, res) in enumerate(_each(analysis_job, todo, workers or _workers()), 1):
             if isinstance(res, str):
-                errors.append((metas[pid].path, res))
+                errors.append((path_of[pid], res))
             else:
                 cat.upsert_analysis(pid, **res)
             saved(i)
             progress("analysis", i, len(todo))
+    return errors
 
-    # 3. events, places, duplicates, local scores (always recomputed: cheap)
-    photos = [p for p in cat.joined() if p.get("phash")]
-    groups = split_events(photos)
-    events = name_events(describe_events(groups))
+
+def settle(cat: Catalog, photos: list[dict], events: list[dict], roots: list[str], errors: list) -> None:
+    """Keep what follows from all photos together: events, moments, scores, blur, favourite marks. The caller commits."""
     cat.replace_events(events)
     event_of = {pid: e["id"] for e in events for pid in e["data"]["photo_ids"]}
     dup = duplicate_groups(photos)
@@ -138,21 +165,14 @@ def _scan(cat: Catalog, roots: list[Path], work: Work, progress: Progress, worke
     for p in photos:
         cat.upsert_analysis(p["id"], event_id=p["event_id"], dup_group=dup.get(p["id"], p["id"]),
                             local_score=scores.get(p["id"], {}).get("local_score"))
-    blur = {pid for pid, s in scores.items() if s["blur"]}
-    cat.kv_set("blur", sorted(blur))
+    cat.kv_set("blur", sorted(pid for pid, s in scores.items() if s["blur"]))
     cat.kv_set("scan_errors", errors)
-    roots_abs = [str(Path(r).resolve()) for r in roots]
-    cat.kv_set("roots", roots_abs)
-    cat.kv_set("favourite_candidates", detect_favourites([(p["id"], p["path"]) for p in photos], roots_abs))
-    cat.commit()
-
-    summary = build_summary(cat, events, len(photos), errors)
-    write_json(work.summary, summary, indent=2)
-    return summary
+    cat.kv_set("roots", roots)
+    cat.kv_set("favourite_candidates", detect_favourites([(p["id"], p["path"]) for p in photos], roots))
 
 
 def summary_again(work: Work) -> dict:
-    """summary.json made anew from the catalog (it was damaged): everything in it is also there."""
+    """summary.json made anew from the catalog (it was damaged, or photos came in): everything in it is also there."""
     cat = Catalog(work.catalog)
     try:
         photos = sum(1 for p in cat.joined() if p.get("phash"))

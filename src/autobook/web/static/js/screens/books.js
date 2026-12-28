@@ -7,11 +7,12 @@ import { dateRange, num, t } from "../i18n.js";
 import { shelfMenu, trashDialog } from "../shelfmenu.js";
 
 const JOB_TEXT = { scan: "books.job.scan", select: "books.job.select", export: "books.job.export",
-  release: "books.job.release", questions: "books.job.questions" };
+  release: "books.job.release", questions: "books.job.questions", add: "add.looking" };
+const JOB_PAGE = { export: "book", release: "print", add: "add" };
 
 function status(b) {
   if (b.job && b.job.kind !== "copy") return { working: true, text: t(JOB_TEXT[b.job.kind] || "books.job.select"),
-    href: bookUrl(b.name, b.job.kind === "export" ? "book" : b.job.kind === "release" ? "print" : "making") };
+    href: bookUrl(b.name, JOB_PAGE[b.job.kind] || "making") };
   const s = stateOf(b);
   return b.job ? { ...s, ready: false, working: true, text: t("books.job.copy") } : s;
 }

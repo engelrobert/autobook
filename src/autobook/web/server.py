@@ -51,6 +51,7 @@ from autobook.library import (
     empty_old_trash,
     free_name,
     list_books,
+    made_from,
     outside,
     photo_folders,
     register_book,  # noqa: F401 - used by the command line and the tests from here
@@ -72,6 +73,7 @@ PID = re.compile(r"^p[0-9a-f]{15}$")
 COOKIE = "autobook_token"
 UPDATE_EVERY_S = 6 * 3600  # how often the running app looks for a new version
 TRASH_EVERY_S = 24 * 3600  # how often it looks for deleted books that have been in the trash long enough
+NEW_PHOTOS_USD = 0.25  # the AI looks at new photos by itself when that costs no more than this
 NAME_LENGTH = 120  # characters of a book's name on the shelf
 QUESTIONS_META = "questions_meta.json"  # language of the saved questions, and whether the AI wrote them
 STATIC = re.compile(r"^(?:[a-z0-9_-]+/){0,2}[a-z0-9_.-]+\.(js|css|json|woff2|svg)$")
@@ -231,7 +233,7 @@ def book_folders(library: Path) -> dict[str, str]:
     """Photo folder -> the book made from it, to recognise a folder that is picked again."""
     out: dict[str, str] = {}
     for name, work in list_books(library).items():
-        for r in photo_folders(work):
+        for r in made_from(work):
             out.setdefault(_folder_key(r), name)
     return out
 
@@ -576,6 +578,82 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
                 return {"ok": True, "found": 0, "gone": 0}
         return start_job(look, name, "move", once=_folder_key(folder))
 
+    # ── new photos for a book that is already made ────────────────────────
+    def _made(name: str) -> tuple[Work, BookPlan, Brief | None]:
+        work = book(name)
+        if not work.plan.exists() or plan_damage(work):
+            raise HTTPException(409, "no selection yet")
+        return work, BookPlan.model_validate(plan_now(work)), read_brief(work.brief)
+
+    @app.post("/api/books/{name}/add")
+    def add_look(name: str, body: dict = Body(default={}), _=Depends(auth)):
+        """Look for new photos: in the book's folders, or in `folder`. The job answers {found, moved, skipped, ai};
+        what was found waits until something is decided about it (GET, DELETE and /place below)."""
+        from autobook.pipeline.newphotos import ask_ai, look
+
+        work, _plan, brief = _made(name)
+        if body.get("folder"):
+            folders = [Path(str(body["folder"])).expanduser()]
+            if not folders[0].is_dir():
+                raise HTTPException(422, "pick a folder with photos")
+        else:
+            folders = photo_folders(work)
+            if not folders or not folders[0].is_dir():
+                gone = str(folders[0]) if folders else ""
+                raise HTTPException(422, {"message": f"the folder is not there: {gone}", "folder": gone})
+            folders = [f for f in folders if f.is_dir()]
+        books = [w.root for w in list_books(library).values()]  # their copies of photos are not new photos
+
+        def make(progress):
+            with lock(name):
+                r = look(work, folders, exclude=books, progress=progress)
+            asked_ai = None  # not under the lock: changes to the book are saved while the AI is at work
+            if r["found"] and brief and brief.use_ai and ai_ready():
+                try:
+                    plan = BookPlan.load(work.plan)
+                    asked_ai = plan.selection == "ai" and ask_ai(
+                        ai_for(work, brief.effort), work, plan, brief, max_usd=NEW_PHOTOS_USD, progress=progress)
+                except Exception:  # noqa: BLE001 - the suggestion then follows the scores without AI
+                    log.warning("the AI did not look at the new photos of %s", name, exc_info=True)
+                    asked_ai = "failed"
+            return {"found": r["found"], "moved": r["moved"], "skipped": skipped_photos(r["errors"]),
+                    "ai": asked_ai or None}
+        return start_job(make, name, "add", once=_folder_key(folders[0]) if body.get("folder") else "")
+
+    @app.get("/api/books/{name}/add")
+    def add_suggestion(name: str, _=Depends(auth)):
+        """The new photos that wait, by the chapter they would go to, with the suggested ones ticked."""
+        from autobook.ai.client import estimate_scoring
+        from autobook.pipeline.newphotos import suggest
+
+        work, plan, brief = _made(name)
+        ai = plan.selection == "ai" and brief is not None and brief.use_ai and ai_ready()
+        return {**suggest(work, plan, brief), "folders": [str(f) for f in photo_folders(work)],
+                "usd_per_100": estimate_scoring(100, brief.effort) if ai else None}
+
+    @app.post("/api/books/{name}/add/place")
+    def add_place(name: str, body: dict = Body(...), _=Depends(auth)):
+        """The plan with the chosen photos. Nothing is saved: the page saves it as a normal change (with Undo)."""
+        from autobook.pipeline.newphotos import place
+
+        work, plan, brief = _made(name)
+        groups = body.get("groups") or []
+        known = {c.id for c in plan.chapters}
+        if any(g.get("to") is not None and g["to"] not in known for g in groups):
+            raise HTTPException(422, "unknown chapter")
+        new, added = place(work, plan, brief, groups)
+        return {"plan": new.model_dump(mode="json", by_alias=True), "added": added}
+
+    @app.delete("/api/books/{name}/add")
+    def add_forget(name: str, _=Depends(auth)):
+        """None of them: the book forgets the new photos that wait."""
+        from autobook.pipeline.newphotos import forget
+
+        work = _made(name)[0]
+        not_busy(name)
+        with lock(name):
+            return {"forgotten": forget(work)}
+
     @app.post("/api/books/{name}/restore")
     def restore(name: str, _=Depends(auth)):
         """The last good version of a damaged plan takes its place. The damaged file is kept under another name."""
@@ -678,6 +756,7 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
     @app.get("/api/books/{name}/state")
     def state(name: str, _=Depends(auth)):
         from autobook.discover.favourites import level
+        from autobook.pipeline.newphotos import waiting
 
         work = book(name)
         if why := plan_damage(work):
@@ -698,6 +777,7 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
                           for p in cat.joined()}
                 cost = cat.total_cost()
                 skipped = skipped_photos(cat.kv_get("scan_errors", []))
+                wait = len(waiting(cat, BookPlan.load(work.plan))) if work.plan.exists() else 0
             finally:
                 cat.close()
         except sqlite3.DatabaseError as e:
@@ -719,7 +799,8 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
         return {"name": name, "info": info, "summary": summary, "suggest": suggest,
                 "questions": read_json(work.questions), "brief": read_json(work.brief),
                 "questions_meta": read_json(work.root / QUESTIONS_META, {}),
-                "plan": plan_now(work), "version": plan_version(work), "photos": photos, "skipped": skipped, "cost": round(cost, 4),
+                "plan": plan_now(work), "version": plan_version(work), "photos": photos, "skipped": skipped,
+                "waiting": wait, "cost": round(cost, 4),
                 "gold": read_json(work.root / "gold.json", {"favourites": []}),
                 "exported": manifest is not None, "ai_available": ai_ready(),
                 "job": running_job(name), "layout_outdated": info["layout_outdated"],

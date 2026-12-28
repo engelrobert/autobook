@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 import statistics
 from datetime import datetime
 
@@ -17,9 +18,20 @@ def _ts(p: dict) -> float:
     return datetime.fromisoformat(p["taken"]).timestamp()
 
 
-def split_events(photos: list[dict], *, min_gap_hours: float = 3.0, gap_factor: float = 4.0,
+MIN_GAP_HOURS, GAP_FACTOR = 3.0, 4.0
+TINY = 3  # photos: a smaller event joins the closer neighbour, if that is within a day
+DAY_S = 24 * 3600
+
+
+def gap_limit(times: list[float], min_gap_hours: float = MIN_GAP_HOURS, gap_factor: float = GAP_FACTOR) -> float:
+    """Seconds without a photo after which a new event begins."""
+    gaps = [b - a for a, b in zip(times, times[1:])]
+    return max(min_gap_hours * 3600, gap_factor * (statistics.median(gaps) if gaps else 0.0))
+
+
+def split_events(photos: list[dict], *, min_gap_hours: float = MIN_GAP_HOURS, gap_factor: float = GAP_FACTOR,
                  jump_km: float = 30.0, jump_min_gap_minutes: float = 30.0,
-                 min_event_size: int = 3) -> list[list[dict]]:
+                 min_event_size: int = TINY) -> list[list[dict]]:
     """Return lists of photos (time-ordered), one list per event.
 
     A new event starts when the gap to the previous photo exceeds
@@ -31,9 +43,7 @@ def split_events(photos: list[dict], *, min_gap_hours: float = 3.0, gap_factor: 
     if not photos:
         return []
     times = [_ts(p) for p in photos]
-    gaps = [b - a for a, b in zip(times, times[1:])]
-    median_gap = statistics.median(gaps) if gaps else 0.0
-    threshold = max(min_gap_hours * 3600, gap_factor * median_gap)
+    threshold = gap_limit(times, min_gap_hours, gap_factor)
 
     events: list[list[dict]] = [[photos[0]]]
     last_pos = (photos[0]["lat"], photos[0]["lon"]) if photos[0].get("lat") is not None else None
@@ -58,7 +68,7 @@ def split_events(photos: list[dict], *, min_gap_hours: float = 3.0, gap_factor: 
                 continue
             before = _ts(ev[0]) - _ts(events[i - 1][-1]) if i > 0 else math.inf
             after = _ts(events[i + 1][0]) - _ts(ev[-1]) if i + 1 < len(events) else math.inf
-            if min(before, after) > 24 * 3600:
+            if min(before, after) > DAY_S:
                 continue
             if before <= after:
                 events[i - 1].extend(ev)
@@ -90,4 +100,59 @@ def describe_events(groups: list[list[dict]]) -> list[dict]:
                      "gps_share": round(len(gps) / len(ev), 2),
                      "track": [[round(a, 5), round(b, 5)] for a, b in gps[:: max(1, len(gps) // 50)]]},
         })
+    return out
+
+
+def extend_events(photos: list[dict], known: list[dict], new: set[str]) -> list[dict]:
+    """The event records after the photos `new` came in. The known events keep their ids, so chapters and wishes
+    go on meaning the same ones: a new photo joins the event it was taken in or right before or after, and only
+    photos from other times make new events. Places of new events are not named here."""
+    photos = sorted(photos, key=lambda p: (p["taken"], p["id"]))
+    records = {e["id"]: e for e in known}
+    times, n = [_ts(p) for p in photos], len(photos)
+    limit = gap_limit(times)
+    gap = lambda k: times[k] - times[k - 1] if 0 < k < n else math.inf  # noqa: E731 - before photo k
+    home: list = [p["event_id"] if p["id"] not in new and p.get("event_id") in records else None for p in photos]
+    fresh: list[range] = []  # new events, as positions in photos; until they get an id, the position stands for it
+    i = 0
+    while i < n:
+        if home[i] is not None:
+            i += 1
+            continue
+        j = i  # photos i to j - 1 are new, between two known ones (or at an end)
+        while j < n and home[j] is None:
+            j += 1
+        before, after = home[i - 1] if i else None, home[j] if j < n else None
+        if before is not None and before == after:
+            home[i:j] = [before] * (j - i)
+        else:
+            cuts = [k for k in range(i, j + 1) if gap(k) > limit] or [max(range(i, j + 1), key=gap)]
+            home[i:cuts[0]] = [before] * (cuts[0] - i)
+            home[cuts[-1]:j] = [after] * (j - cuts[-1])
+            for a, b in zip(cuts, cuts[1:]):
+                for ev in split_events(photos[a:b]):
+                    fresh.append(range(a, a + len(ev)))
+                    home[a:a + len(ev)] = [a] * len(ev)
+                    a += len(ev)
+        i = j
+    for ev in fresh:
+        before, after = gap(ev.start), gap(ev.stop)
+        if len(ev) < TINY and min(before, after) <= DAY_S:
+            home[ev.start:ev.stop] = [home[ev.start - 1] if before <= after else home[ev.stop]] * len(ev)
+    number = max((int(m.group(1)) for e in records if (m := re.match(r"ev_(\d+)$", e))), default=0)
+    ids: dict = {}
+    for h in home:
+        if h not in records and h not in ids:
+            ids[h] = f"ev_{number + len(ids) + 1:02d}"
+    home = [ids.get(h, h) for h in home]
+    groups: dict[str, list[dict]] = {}
+    for p, h in zip(photos, home):
+        groups.setdefault(h, []).append(p)
+    out = describe_events(list(groups.values()))
+    for e, eid in zip(out, groups):
+        e["id"] = eid
+        old = records.get(eid) or {}
+        if old.get("place") and not old["data"].get("place_inferred"):
+            e.update(place=old["place"], country=old.get("country"))
+            e["data"].update({k: v for k, v in old["data"].items() if k == "admin1"})
     return out

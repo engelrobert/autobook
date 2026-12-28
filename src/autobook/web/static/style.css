@@ -613,3 +613,14 @@ button.lb-sib:hover { border-color: #fff; }
 .folder-row:hover { border-color: var(--line-strong); }
 .gone-photo { width: 132px; height: 96px; object-fit: cover; border-radius: 10px; filter: grayscale(.8); opacity: .75; }
 .skipped { display: flex; flex-direction: column; gap: 10px; }
+
+/* new photos for a book that is already made */
+.add-choice { flex-direction: row; align-items: flex-start; gap: 16px; color: var(--ink); }
+.add-choice .icon { flex-shrink: 0; color: var(--accent); }
+.add-choice .choice-sub { overflow-wrap: anywhere; }
+.add-progress { display: flex; flex-direction: column; gap: 12px; width: 100%; max-width: 640px; text-align: left; }
+.add-group { display: flex; flex-direction: column; gap: 16px; }
+.add-group > .row { align-items: flex-end; }
+.add-group .field input { width: min(420px, 100%); font: 600 20px var(--serif); }
+.add-group select { max-width: 320px; }
+.add-group .btn { align-self: flex-start; }

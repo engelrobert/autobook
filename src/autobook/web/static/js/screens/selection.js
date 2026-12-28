@@ -4,7 +4,7 @@
 import { api, bookApi, bookUrl } from "../api.js";
 import { chapterStep, countSlider } from "../count.js";
 import { el, icon, popup, show } from "../dom.js";
-import { dateRange, shortDay, t, weekday } from "../i18n.js";
+import { dateRange, num, shortDay, t, weekday } from "../i18n.js";
 import { historyButtons } from "../history.js";
 import * as P from "../plan.js";
 import { titlesDialog } from "../titles.js";
@@ -97,12 +97,15 @@ function draw(B) {
         editable(plan.book.title, v => P.change(t("done.title"), p => { p.book.title = v; }), "h1", t("sel.editTitle")),
         editable(plan.book.subtitle, v => P.change(t("done.subtitle"), p => { p.book.subtitle = v; }), "p",
           t("sel.editBookSubtitle"), { allowEmpty: true, placeholder: t("sel.addSubtitle"), cls: "subtitle" }),
-        el("button", { class: "btn small ghost suggest-btn", onclick: () => titlesDialog(B) }, icon("star", 18),
-          t("titles.button")),
+        el("div", { class: "row tight" },
+          el("button", { class: "btn small ghost suggest-btn", onclick: () => titlesDialog(B) }, icon("star", 18), t("titles.button")),
+          el("a", { class: "btn small ghost", href: bookUrl(B.name, "add") }, icon("plus", 18), t("add.menu"))),
         el("span", { class: "muted" }, t("sel.stats", { n: total, c: t("sel.chapterCount", { n: plan.chapters.length }), p: pages })),
         byDateButton(B, "narrow-only")),
       el("div", { class: "row" }, historyButtons(), statusEl,
         el("a", { class: "btn primary big", href: bookUrl(B.name, "book") }, t("sel.next"), icon("next", 22)))),
+    B.waiting ? el("div", { class: "card note row" }, el("span", { class: "grow" }, t("add.waiting", { n: B.waiting, nf: num(B.waiting) })),
+      el("a", { class: "btn small", href: bookUrl(B.name, "add") }, t("add.see"))) : null,
     countSlider(B, { onPreview: r => preview(B, r) }),
     plan.warnings && plan.warnings.length ? el("details", { class: "card note" },
       el("summary", {}, t("sel.warnings", { n: plan.warnings.length })), el("pre", {}, plan.warnings.join("\n"))) : null,
