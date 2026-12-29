@@ -39,7 +39,8 @@ from autobook.cluster.folders import clean_label
 from autobook.discover.favourites import FOLDER_WORDS
 from autobook.discover.walk import IMAGE_EXTS
 from autobook.export.profile import load_profile
-from autobook.files import read_json, set_aside, warn_once, write_json, write_text
+from autobook.files import read_json, remove_tree, set_aside, warn_once, write_json, write_text
+from autobook.jobs import Jobs, Stopped, unstoppable
 from autobook.library import (
     KEEP_DAYS,
     RELEASE,
@@ -58,6 +59,7 @@ from autobook.library import (
     remove_for_good,
     set_shelf_name,
     shelf_name,
+    shown_name,
     trash,
     trash_count,
 )
@@ -104,10 +106,11 @@ def _mtime(p: Path) -> float:
 
 def freshness(work: Work) -> dict:
     """Whether the pages and the print file still match the plan (both are made again on demand)."""
+    from autobook.export.fotobuch import BEFORE, template_current
+
     manifest = read_json(work.manifest)
-    if not manifest:
+    if not manifest or (work.root / BEFORE).exists():  # there is none, or it is being made (or was never finished)
         return {"layout_outdated": True, "print_outdated": True}
-    from autobook.export.fotobuch import template_current
 
     project = Path(manifest["project_dir"])
     pdf, final = _mtime(project / "book.pdf"), _mtime(project / "book_final.pdf")
@@ -286,9 +289,7 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
     library.mkdir(parents=True, exist_ok=True)
     app = FastAPI(title="autobook", docs_url=None, redoc_url=None, openapi_url=None)
     locks: dict[str, threading.Lock] = {}
-    asked: dict[str, object] = {}  # job -> what it was asked for
-    jobs: dict[str, dict] = {}
-    starting = threading.Lock()  # two clicks (or two tabs) at the same moment
+    jobs = app.state.jobs = Jobs()
     making = threading.Lock()  # book folders appear and disappear one at a time
     refilled: dict[str, str] = {}  # book -> version of its plan before autobook itself added photos
     static = resources.files("autobook.web").joinpath("static")
@@ -306,56 +307,51 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
         return books[name]
 
     def lock(name: str) -> threading.Lock:
+        """Held while the book's plan or photos change."""
         return locks.setdefault(name, threading.Lock())
+
+    def project_lock(name: str) -> threading.Lock:
+        """Held while Fotobuch works on the book: changes can be saved while the print file is being made."""
+        return locks.setdefault(f"{name}/project", threading.Lock())
 
     def start_job(fn: Callable, book_name: str | None = None, kind: str = "", once=None) -> dict:
         """Run fn(progress) in a thread; the page polls GET /api/job/{id} (browsers give up on
         responses after ~5 minutes, and AI runs can take longer). A page opened later finds the
-        book's running job in its state and follows it.
-        once: what the job was asked for. The same again while it is still running (a double click, a second
-        tab) follows that job instead of doing, and paying for, everything twice."""
-        with starting:
+        book's running job in its state and follows it. once: see Jobs.start."""
+        with jobs.starting:
             if book_name is not None:
                 book(book_name)  # deleted a moment ago, in another window
-            if once is not None:
-                for j in jobs.values():
-                    if (j["status"], j["book"], j["kind"]) == ("running", book_name, kind) and asked.get(j["id"]) == once:
-                        return {"job": j["id"]}
-            jid = secrets.token_hex(8)
-            asked[jid] = once
-            job = jobs[jid] = {"id": jid, "kind": kind, "status": "running", "stage": "", "done": 0, "total": 0,
-                               "book": book_name}
-
-        def progress(stage: str, done: int, total: int) -> None:
-            job.update(stage=stage, done=done, total=total)
-
-        def run() -> None:
-            what, start = f"{kind or 'job'} {jid}" + (f" of {book_name!r}" if book_name else ""), time.monotonic()
-            log.info("%s: started", what)
-            try:
-                job.update(status="done", result=fn(progress))
-                log.info("%s: done after %.0f s", what, time.monotonic() - start)
-            except Exception as e:
-                log.exception("%s: failed after %.0f s (step %r)", what, time.monotonic() - start, job["stage"])
-                job.update(status="error", error=f"{type(e).__name__}: {e}")
-        threading.Thread(target=run, daemon=True, name=f"autobook-job-{jid}").start()
-        return {"job": jid}
+            if jobs.closed:
+                raise HTTPException(503, "autobook is closing")
+            return {"job": jobs.start(fn, book_name, kind, once)}
 
     def running_job(name: str) -> dict | None:
-        found = [j for j in list(jobs.values()) if j["book"] == name and j["status"] == "running"]
-        return {k: found[-1][k] for k in ("id", "kind", "stage", "done", "total")} if found else None
+        """The job a page of this book follows; one that was asked to stop is only finishing."""
+        found = [j for j in jobs.running(name) if not j["stopping"]]
+        return {k: found[-1][k] for k in ("id", "kind", "stage", "done", "total", "can_stop")} if found else None
 
     def not_busy(name: str, but: str = "") -> None:
         """Not while autobook is working on this book (except for a job of this kind)."""
-        if (j := running_job(name)) and j["kind"] != but:
+        if any(j["kind"] != but for j in jobs.running(name)):
             raise HTTPException(409, {"busy": True, "message": "autobook is working on this book"})
+
+    def at_work() -> list[str]:
+        """The books autobook is working on, as the shelf calls them ("" for a new version being downloaded)."""
+        books = list_books(library)
+        return list(dict.fromkeys(shown_name(books[j["book"]], j["book"]) if j["book"] in books else j["book"] or ""
+                                  for j in jobs.running()))
+
+    app.state.at_work = at_work
 
     def ai_ready() -> bool:
         """An AI client can be made now (a key entered in the page counts at once)."""
         return ai_factory is not None and bool(getattr(ai_factory, "ready", lambda: True)())
 
-    def ai_for(work: Work, effort: str):
-        return ai_factory(work, effort) if ai_ready() else None
+    def ai_for(work: Work, effort: str, progress):
+        ai = ai_factory(work, effort) if ai_ready() else None
+        if ai is not None:
+            ai.check = progress.check
+        return ai
 
     def check_now_and_then():  # at start, then every 6 hours (autobook may run for days in the tray)
         while True:
@@ -415,7 +411,7 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
         """Download the new version, then restart into it. Never while autobook is working."""
         if not updater.status()["available"]:
             raise HTTPException(409, "no update available")
-        if any(j["status"] == "running" for j in jobs.values()):
+        if jobs.running():
             raise HTTPException(409, "autobook is busy; try again when it is done")
 
         def make(progress):
@@ -484,9 +480,17 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
 
     @app.get("/api/job/{jid}")
     def job_status(jid: str, _=Depends(auth)):
-        if jid not in jobs:
+        job = jobs.get(jid)
+        if job is None:
             raise HTTPException(404, "unknown job")
-        return jobs[jid]
+        return job
+
+    @app.post("/api/job/{jid}/stop")
+    def job_stop(jid: str, _=Depends(auth)):
+        """Ask a job to stop. {stopping: false}: too late, it is finishing or has ended."""
+        if jobs.get(jid) is None:
+            raise HTTPException(404, "unknown job")
+        return {"stopping": jobs.stop(jid)}
 
     # ── library ──────────────────────────────────────────────────────────
     @app.get("/api/books")
@@ -537,7 +541,15 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
 
         def scan(progress):
             with lock(name):
-                return run_scan([folder], work, progress=progress)
+                try:
+                    return run_scan([folder], work, progress=progress)
+                except Stopped as e:
+                    if not e.quitting:  # a new book nobody wants: nothing of it stays on the shelf
+                        try:
+                            remove_tree(work.root)
+                        except OSError:
+                            log.warning("cannot remove the unfinished book %s", name, exc_info=True)
+                    raise
         return {**start_job(scan, name, "scan"), "book": name}
 
     @app.post("/api/books/{name}/scan")
@@ -612,7 +624,7 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
                 try:
                     plan = BookPlan.load(work.plan)
                     asked_ai = plan.selection == "ai" and ask_ai(
-                        ai_for(work, brief.effort), work, plan, brief, max_usd=NEW_PHOTOS_USD, progress=progress)
+                        ai_for(work, brief.effort, progress), work, plan, brief, max_usd=NEW_PHOTOS_USD, progress=progress)
                 except Exception:  # noqa: BLE001 - the suggestion then follows the scores without AI
                     log.warning("the AI did not look at the new photos of %s", name, exc_info=True)
                     asked_ai = "failed"
@@ -705,7 +717,7 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
             raise HTTPException(409, "this book cannot be copied")
 
         def make(progress):
-            with lock(name):
+            with lock(name), project_lock(name):
                 try:
                     return {"book": copy_book(library, work, new, progress, making)}
                 except NoSpace as e:
@@ -715,7 +727,7 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
     @app.delete("/api/books/{name}")
     def delete(name: str, _=Depends(auth)):
         """Into the trash; the answer's id brings it back. A book outside the library only leaves the shelf."""
-        with starting:  # no job for it can start meanwhile
+        with jobs.starting:  # no job for it can start meanwhile
             work = book(name)
             not_busy(name)
             with lock(name), making:
@@ -877,9 +889,11 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
 
         def make(progress):
             with lock(name):
-                qs = build_questions(summary, work, ai_for(work, body.get("effort", "high")) if use_ai else None, lang)
-            write_json(work.questions, [q.model_dump() for q in qs], indent=2)
-            write_json(work.root / QUESTIONS_META, {"lang": lang, "ai": use_ai})
+                ai = ai_for(work, body.get("effort", "high"), progress) if use_ai else None
+                qs = build_questions(summary, work, ai, lang)
+            with unstoppable(progress):
+                write_json(work.questions, [q.model_dump() for q in qs], indent=2)
+                write_json(work.root / QUESTIONS_META, {"lang": lang, "ai": use_ai})
             return [q.model_dump() for q in qs]
         return start_job(make, name, "questions", once=(lang, use_ai))
 
@@ -938,10 +952,11 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
 
         def make(progress):
             with lock(name):
-                ai = ai_for(work, brief.effort) if brief.use_ai else None
+                ai = ai_for(work, brief.effort, progress) if brief.use_ai else None
                 plan = build_plan(work, brief, ai=ai, profile=brief.profile, batch=False, progress=progress)
-                plan.save(work.plan, work.plan_history)
-                history.clear(work.plan_history)
+                with unstoppable(progress):  # until here the book is the one it was
+                    plan.save(work.plan, work.plan_history)
+                    history.clear(work.plan_history)
             return json.loads(work.plan.read_text(encoding="utf-8"))
         return start_job(make, name, "select", once=brief.model_dump(exclude={"created"}))
 
@@ -990,7 +1005,7 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
     @app.get("/api/books/{name}/version")
     def version_now(name: str, _=Depends(auth)):
         """Asked when a tab comes to the front again: is what it shows still the book?"""
-        return {"version": plan_version(book(name)), "busy": running_job(name) is not None}
+        return {"version": plan_version(book(name)), "busy": bool(jobs.running(name))}
 
     @app.get("/api/books/{name}/history")
     def undo_steps(name: str, _=Depends(auth)):
@@ -1013,7 +1028,10 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
             from autobook.pipeline.resize import favourite_ids, reserve, resize
 
             filled = 0  # photos added instead of blank pages: the page reloads the plan
-            with lock(name):
+            for j in jobs.running(name):
+                if j["kind"] == "release":  # the print file of the pages that are replaced now
+                    jobs.stop(j["id"])
+            with lock(name), project_lock(name):
                 try:
                     plan = BookPlan.load(work.plan)
                     _focus(work, plan, progress)
@@ -1028,10 +1046,11 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
                                                 target=target)
                         if not added:  # nothing left to add: the blank pages stay
                             break
-                        if not filled:
-                            refilled[name] = plan_version(work)
-                        history.push(work.plan_history, read_json(work.plan), "")
-                        plan.save(work.plan)
+                        with unstoppable(progress):
+                            if not filled:
+                                refilled[name] = plan_version(work)
+                            history.push(work.plan_history, read_json(work.plan), "")
+                            plan.save(work.plan)
                         r = export(plan, work, profile=None, progress=progress)
                         filled += len(added)
                     if filled:
@@ -1063,7 +1082,7 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
             return
         progress("focus", 0, 1)
         try:
-            find_focus(ai_for(work, brief.effort if brief else "high"), work, todo, batch=False)
+            find_focus(ai_for(work, brief.effort if brief else "high", progress), work, todo, batch=False)
         except Exception:  # noqa: BLE001 - the layout goes on with centred photos
             log.warning("no focus points for %d photos of %s", len(todo), work.root.name, exc_info=True)
 
@@ -1099,7 +1118,7 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
                 roots = cat.kv_get("roots", [])
             finally:
                 cat.close()
-            ai = ai_for(work, brief.effort if brief else "high")
+            ai = ai_for(work, brief.effort if brief else "high", progress)
             progress("titles", 0, 2 if not only else 1)
             others = [c.title for c in plan.chapters if only and c.id != only]
             chapters = chapter_titles(ai, work, title_inputs(chs, roots), language=plan.book.language, tone=tone,
@@ -1130,8 +1149,8 @@ def create_app(library: Path, token: str, *, ai_factory: Callable | None = None,
 
         def make(progress):
             progress("release", 0, 1)
-            with lock(name):
-                return release(work).as_dict()
+            with project_lock(name):
+                return release(work, progress=progress).as_dict()
         return start_job(make, name, "release", once=(_mtime(work.plan), _mtime(work.manifest)))
 
     def _project(work: Work) -> Path:
@@ -1264,4 +1283,8 @@ def serve(library: Path, *, port: int = 0, open_browser: bool = True, ai_factory
     print(f"autobook: {url}\n(Ctrl+C to stop)", flush=True)  # visible at once, also when piped
     if open_browser:
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()
-    make_server(library, token, port, ai_factory=ai_factory).run()
+    server = make_server(library, token, port, ai_factory=ai_factory)
+    try:
+        server.run()
+    finally:
+        server.config.app.state.jobs.close()

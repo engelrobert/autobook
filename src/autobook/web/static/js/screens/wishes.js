@@ -3,9 +3,10 @@
 
 import { keyDialog } from "../appinfo.js";
 import { findFolder } from "../folders.js";
-import { G, api, bookApi, bookUrl, profileOf, runJob, thumbUrl } from "../api.js";
+import { G, Left, Stopped, api, bookApi, bookUrl, profileOf, runJob, thumbUrl } from "../api.js";
 import { el, icon, show, toast } from "../dom.js";
 import { dateRange, getLang, num, shortDay, t } from "../i18n.js";
+import { stopButton } from "../stop.js";
 
 const SKIP = new Set(["target_photos"]);  // answered by the thickness slider
 const EFFORTS = ["low", "medium", "high", "max"];
@@ -260,15 +261,20 @@ function render(B) {
     const effort = el("select", {}, EFFORTS.map(v => el("option", { value: v, selected: S.effort === v }, t(`effort.${v}`))));
     effort.addEventListener("change", () => { S.effort = effort.value; changed({ redraw: false }); });
     const tailor = G.ai_available ? el("button", { class: "btn ghost", onclick: async () => {
+      const stop = stopButton("btn small ghost");
       tailor.disabled = true;
       tailor.textContent = t("wishes.tailoring");
+      tailor.after(stop);
       try {
-        B.questions = await runJob(bookApi(B.name, "questions"), { ai: true, effort: S.effort, ui_language: getLang() });
+        B.questions = await runJob(bookApi(B.name, "questions"), { ai: true, effort: S.effort, ui_language: getLang() }, undefined, { stop, page: true });
         B.questions_meta = { lang: getLang(), ai: true };
         B.brief = null;
         render(B);
       } catch (e) {
-        tailor.textContent = t("err.short", { msg: e.message });
+        if (e instanceof Left) return;
+        stop.remove();
+        tailor.disabled = !(e instanceof Stopped);
+        tailor.textContent = e instanceof Stopped ? t("wishes.tailor") : t("err.short", { msg: e.message });
       }
     } }, t("wishes.tailor")) : null;
     return el("details", { class: "card more", open: !!sessionStorage.getItem(`more:${B.name}`) || null,

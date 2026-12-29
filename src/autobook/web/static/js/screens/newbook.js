@@ -1,8 +1,9 @@
 // New book, step 1: choose the folder with the photos, name the book, let autobook look at them.
 
-import { api, bookUrl, enc, nameOf, poll } from "../api.js";
-import { el, icon, progressBar, show } from "../dom.js";
+import { Left, Stopped, api, bookUrl, enc, nameOf, poll } from "../api.js";
+import { el, icon, progressBar, show, toast } from "../dom.js";
 import { dateRange, num, t } from "../i18n.js";
+import { stopButton } from "../stop.js";
 
 let selected = null;
 
@@ -131,17 +132,23 @@ async function render(path) {
       return;
     }
     const line = el("span", { class: "muted" }, t("new.scanning"));
-    const holder = el("div", { class: "grow" }, progressBar(0));
+    const holder = el("div", { class: "grow" }, progressBar(0)), stop = stopButton();
     bar.replaceChildren(el("div", { class: "action-bar" },
-      el("div", { class: "grow col" }, el("span", { class: "serif h3" }, t("new.looking", { name: selected.label })), line, holder)));
+      el("div", { class: "grow col" }, el("span", { class: "serif h3" }, t("new.looking", { name: selected.label })), line, holder), stop));
     try {
       await poll(res.job, j => {
         if (j.total) {
           line.textContent = t("new.scanProgress", { done: num(j.done), total: num(j.total) });
           holder.replaceChildren(progressBar(j.done / j.total));
         }
-      });
+      }, { stop, page: true });
     } catch (e) {
+      if (e instanceof Left) return;
+      if (e instanceof Stopped) {  // nothing was made: the folder is still chosen
+        toast(t("stop.done"));
+        drawBar();
+        return;
+      }
       bar.replaceChildren(el("p", { class: "error" }, t("new.failed", { msg: e.message })));
       return;
     }

@@ -1,17 +1,18 @@
 // Choose a folder in a dialog: "Where are the photos now?" for a book whose photos were moved, and the
 // folder new photos come from.
 
-import { api, bookApi, enc, poll } from "./api.js";
+import { Stopped, api, bookApi, enc, poll } from "./api.js";
 import { el, icon } from "./dom.js";
 import { num, t } from "./i18n.js";
+import { stopButton } from "./stop.js";
 
 // Resolves with the answer {found, gone} once the photos were found again, or null when closed.
 export function findFolder(book, was) {
   const parent = was ? was.replace(/[\\/][^\\/]+[\\/]*$/, "") || null : null;
-  return folderDialog({ title: t("move.title"), lead: t("move.lead"), take: t("move.take"), start: parent, use: async (folder, say) => {
+  return folderDialog({ title: t("move.title"), lead: t("move.lead"), take: t("move.take"), start: parent, use: async (folder, say, stop) => {
     say(t("new.scanning"));
     const { job } = await api("POST", bookApi(book, "move"), { folder });
-    const r = await poll(job, j => { if (j.total) say(t("move.looking", { done: num(j.done), total: num(j.total) })); });
+    const r = await poll(job, j => { if (j.total) say(t("move.looking", { done: num(j.done), total: num(j.total) })); }, { stop });
     if (r.ok) return r;
     say(t(r.found || r.gone === 1 ? "move.wrong" : "move.none", { n: r.gone, found: num(r.found), gone: num(r.gone) }), true);
     return null;
@@ -22,8 +23,8 @@ export function findFolder(book, was) {
 export const pickFolder = start => folderDialog({ title: t("add.folderTitle"), lead: t("add.folderLead"), take: t("add.folderTake"),
   start, use: folder => folder });
 
-// use(folder, say) does something with the chosen folder; what it answers is the result, and nothing keeps the
-// dialog open. While it works nothing can be pressed.
+// use(folder, say, stop) does something with the chosen folder; what it answers is the result, and nothing keeps the
+// dialog open. While it works nothing can be pressed but "Cancel", if a job is given that button (stop).
 function folderDialog({ title, lead, take: takeLabel, start, use }) {
   return new Promise(resolve => {
     document.querySelector(".modal-back")?.remove();
@@ -41,11 +42,12 @@ function folderDialog({ title, lead, take: takeLabel, start, use }) {
       resolve(answer || null);
     };
     const keys = e => { if (e.key === "Escape") close(); };
+    const shut = el("button", { class: "btn ghost", onclick: () => close() }, t("key.close"));
     const back = el("div", { class: "modal-back", onclick: e => { if (e.target === back) close(); } },
       el("div", { class: "modal card wide-modal", role: "dialog", "aria-modal": "true", "aria-label": title },
         el("h2", {}, title), el("p", {}, lead),
         el("div", { class: "row tight" }, up, place), list, msg,
-        el("div", { class: "row between" }, el("button", { class: "btn ghost", onclick: () => close() }, t("key.close")), take)));
+        el("div", { class: "row between" }, shut, take)));
 
     async function go(path) {
       try {
@@ -71,11 +73,15 @@ function folderDialog({ title, lead, take: takeLabel, start, use }) {
     async function choose(folder) {
       busy = take.disabled = up.disabled = true;
       let answer = null;
+      const stop = stopButton();
+      shut.replaceWith(stop);
       try {
-        answer = await use(folder, say);
+        answer = await use(folder, say, stop);
       } catch (e) {
-        say(t("err.short", { msg: e.message }), true);
+        if (e instanceof Stopped) say(t("stop.done"));
+        else say(t("err.short", { msg: e.message }), true);
       }
+      stop.replaceWith(shut);
       busy = take.disabled = up.disabled = false;
       if (answer) close(answer);
     }

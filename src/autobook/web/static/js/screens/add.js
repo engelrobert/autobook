@@ -1,12 +1,13 @@
 // New photos for a book that is already made: say where they are, wait while autobook looks, then decide. The
 // photos are shown by the chapter they would go to, with autobook's suggestion ticked.
 
-import { api, bookApi, bookUrl, poll } from "../api.js";
+import { Left, Stopped, api, bookApi, bookUrl, poll } from "../api.js";
 import { el, icon, progressBar, show, toast } from "../dom.js";
 import { findFolder, pickFolder } from "../folders.js";
 import { dateRange, num, t } from "../i18n.js";
 import { aspect, favBadge, img } from "../photos.js";
 import * as P from "../plan.js";
+import { stopButton } from "../stop.js";
 import { openLightbox } from "./lightbox.js";
 import { costText, skippedList } from "./wishes.js";
 
@@ -62,8 +63,8 @@ function where(B, s, answer) {
 
 // ── autobook looks at them ───────────────────────────────────────────────
 async function looking(B, job) {
-  const line = el("span", { class: "muted" }), bar = el("div", {}, progressBar(0));
-  show(el("div", { class: "page narrow center" }, el("h1", {}, t("add.looking")), el("div", { class: "card add-progress" }, line, bar),
+  const line = el("span", { class: "muted" }), bar = el("div", {}, progressBar(0)), stop = stopButton();
+  show(el("div", { class: "page narrow center" }, el("h1", {}, t("add.looking")), el("div", { class: "card add-progress" }, line, bar), stop,
     el("p", { class: "muted" }, t("making.leave"))));
   const draw = j => {
     const ai = j.stage === "score";
@@ -71,14 +72,16 @@ async function looking(B, job) {
     bar.replaceChildren(progressBar(j.total ? j.done / j.total : 0));
   };
   draw(job);
-  const here = location.hash;
   try {
-    const answer = await poll(job.id, draw);
-    if (location.hash !== here) return;
-    last = { book: B.name, answer };
+    last = { book: B.name, answer: await poll(job.id, draw, { stop, page: true }) };
     redraw();
   } catch (e) {
-    if (location.hash !== here) return;
+    if (e instanceof Left) return;
+    if (e instanceof Stopped) {  // photos it had found already (the AI was looking at them) are there to decide about
+      toast(t("stop.done"));
+      redraw();
+      return;
+    }
     show(el("div", { class: "page narrow" }, el("h1", {}, t("err.title")), el("p", { class: "lead" }, t("add.failed")),
       el("details", { class: "card" }, el("summary", {}, t("print.details")), el("pre", {}, e.message)),
       el("div", { class: "row" }, el("button", { class: "btn primary", onclick: redraw }, t("save.retry")),

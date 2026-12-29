@@ -18,7 +18,8 @@ from pypdf import PdfReader, PdfWriter
 from autobook.export.fotobuch import PROJECT, Fotobuch
 from autobook.export.profile import Profile, load_profile
 from autobook.export.shrink import TooLarge, fit
-from autobook.files import write_json
+from autobook.files import remove_tree, write_json, write_text
+from autobook.jobs import Stopped, check
 from autobook.plan.models import BookPlan, CoverSize
 from autobook.settings import Work, no_window
 
@@ -27,6 +28,7 @@ DPI_LINE = re.compile(r"Page (\d+): (\S+) — (\d+) DPI")
 
 
 RELEASE_FILE = "release.json"  # in the work dir: the last check of the print file
+STARTED = "print.started"  # next to the project while Fotobuch makes the print file
 PRINT_DIR = "print"  # in the work dir: the files to upload, when the printer wants them separate
 NAMES = {"de": ("Innenteil", "Umschlag"), "en": ("Interior", "Cover")}
 UNSAFE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
@@ -239,13 +241,39 @@ def print_files(pdf: Path, out: Path, *, title: str, language: str = "en", has_c
     return files
 
 
-def release(work: Work, profile: Profile | str | None = None, fb: Fotobuch | None = None) -> Preflight:
+def _build(fb: Fotobuch, project_dir: Path, progress) -> str:
+    """Fotobuch writes the PDF for the printer. The project does not change, so it can be ended in between. But it
+    takes chapter pages and other full-page pictures from its cache as they are, even when they are only half
+    written: after a print file that was not finished (stopped, or autobook was closed) all are made again."""
+    started = project_dir.parent / STARTED
+    if started.exists():
+        for pictures in (project_dir / ".fotobuch" / "cache").glob("*/final"):
+            remove_tree(pictures)
+    write_text(started, "")
+    project = project_dir / f"{PROJECT}.yaml"
+    before = project.read_bytes()
+    try:
+        with fb.may_stop(progress):
+            out = fb.run(["build", "release"], project_dir)
+        started.unlink()
+        return out
+    except Stopped:
+        if project.read_bytes() != before:
+            project.write_bytes(before)
+        for left in (project_dir / f"{PROJECT}_final.pdf", project_dir / ".git" / "index.lock"):
+            left.unlink(missing_ok=True)
+        raise
+
+
+def release(work: Work, profile: Profile | str | None = None, fb: Fotobuch | None = None,
+            progress=lambda *a: None) -> Preflight:
     manifest = json.loads(work.manifest.read_text(encoding="utf-8"))
     profile = profile if isinstance(profile, Profile) else load_profile(profile or manifest["profile"])
     plan = BookPlan.load(work.plan) if work.plan.exists() else None
     project_dir = Path(manifest["project_dir"])
     fb = fb or Fotobuch()
-    out = fb.run(["build", "release"], project_dir)
+    (work.root / RELEASE_FILE).unlink(missing_ok=True)  # it was about the file that is replaced now
+    out = _build(fb, project_dir, progress)
     dpi_warnings = [f"page {m.group(1)}: {m.group(2)} at {m.group(3)} DPI" for m in DPI_LINE.finditer(out)]
     pdf = project_dir / f"{PROJECT}_final.pdf"
     has_cover = bool(manifest.get("cover"))
@@ -259,9 +287,10 @@ def release(work: Work, profile: Profile | str | None = None, fb: Fotobuch | Non
     for f in uploads:
         if limit and f.suffix == ".pdf":
             try:
-                fit(f, limit)
+                fit(f, limit, lambda done, total: check(progress))
             except TooLarge as e:
                 too_large = e
+    check(progress)
     rep = preflight(pdf, profile, has_cover=has_cover, dpi_warnings=dpi_warnings, uploads=uploads,
                     cover_size=plan.book.cover_size if plan else None, too_large=too_large)
     rep.files.extend(uploads)

@@ -26,11 +26,20 @@ PORT = 8765  # the usual address; another free port when it is taken
 TEXTS = {
     "de": {"open": "autobook öffnen", "check": "Nach Updates suchen", "quit": "Beenden",
            "current": "autobook ist auf dem neuesten Stand.", "update": "Eine neue Version ist da: {v}",
-           "failed": "Die Suche nach Updates hat nicht geklappt: {e}"},
+           "failed": "Die Suche nach Updates hat nicht geklappt: {e}",
+           "busy": "autobook arbeitet noch an „{book}“.", "busyMany": "autobook arbeitet noch an {n} Büchern.",
+           "busyUpdate": "autobook lädt gerade eine neue Version.",
+           "lost": "Wenn du jetzt beendest, wird das abgebrochen. Deine Bücher bleiben, wie sie sind.",
+           "ask": "Trotzdem beenden?", "again": "Wähle noch einmal „Beenden“, um trotzdem zu beenden."},
     "en": {"open": "Open autobook", "check": "Check for updates", "quit": "Quit",
            "current": "autobook is up to date.", "update": "A new version is available: {v}",
-           "failed": "Checking for updates did not work: {e}"},
+           "failed": "Checking for updates did not work: {e}",
+           "busy": "autobook is still working on “{book}”.", "busyMany": "autobook is still working on {n} books.",
+           "busyUpdate": "autobook is downloading a new version.",
+           "lost": "If you quit now, that is cancelled. Your books stay as they are.",
+           "ask": "Quit anyway?", "again": "Choose “Quit” again to quit anyway."},
 }
+ASK_AGAIN_S = 60  # so long after the warning "Quit" means it
 log = logging.getLogger("autobook.app")
 
 
@@ -95,9 +104,31 @@ def console_streams() -> None:
             setattr(sys, name, open(os.devnull, "w", encoding="utf-8"))  # noqa: SIM115 - for the whole run
 
 
-def tray(url: str, server, updater, pystray=None) -> None:
+def ask_to_quit(text: str) -> bool | None:
+    """A yes/no question in a window of Windows itself. None: there is no such window here."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+
+    yes_no, warning, second, in_front = 0x4, 0x30, 0x100, 0x10000 | 0x40000  # "No" is the button Enter presses
+    try:
+        return ctypes.windll.user32.MessageBoxW(None, text, "autobook", yes_no | warning | second | in_front) == 6
+    except (AttributeError, OSError):
+        log.warning("no window to ask in", exc_info=True)
+        return None
+
+
+def still_working(books: list[str], t: dict[str, str]) -> str:
+    named = [b for b in books if b]
+    what = t["busyUpdate"] if not named else t["busy"].format(book=named[0]) if len(named) == 1 \
+        else t["busyMany"].format(n=len(named))
+    return f"{what} {t['lost']}"
+
+
+def tray(url: str, server, updater, pystray=None, at_work=lambda: []) -> None:
     """The icon next to the clock; returns when "Quit" is chosen. Without pystray (e.g. a Linux
-    desktop without tray support) it waits until the server stops (Ctrl+C)."""
+    desktop without tray support) it waits until the server stops (Ctrl+C).
+    at_work(): the books autobook is working on; "Quit" then asks first."""
     if pystray is None:
         try:
             import pystray
@@ -122,7 +153,20 @@ def tray(url: str, server, updater, pystray=None) -> None:
         else:
             icon.notify(t["current"], "autobook")
 
+    warned = 0.0
+
     def quit_app(icon, item):
+        nonlocal warned
+        if books := at_work():
+            text = still_working(books, t)
+            sure = ask_to_quit(f"{text}\n\n{t['ask']}")
+            if sure is None:  # no window to ask in: a note, and the second time it is meant
+                sure = warned and time.monotonic() - warned < ASK_AGAIN_S
+                if not sure:
+                    warned = time.monotonic()
+                    icon.notify(f"{text} {t['again']}", "autobook")
+            if not sure:
+                return
         server.should_exit = True
         icon.stop()
 
@@ -172,8 +216,10 @@ def main(argv: list[str] | None = None) -> None:
     write_json(d / "instance.json", {"pid": os.getpid(), "url": url})
     try:
         webbrowser.open(url)
-        tray(url, server, updater)
+        tray(url, server, updater, at_work=server.config.app.state.at_work)
     finally:
+        if not server.config.app.state.jobs.close():  # they stop at a point where nothing is lost
+            log.warning("a step was still running when autobook ended")
         server.should_exit = True
         (d / "instance.json").unlink(missing_ok=True)
         thread.join(timeout=5)

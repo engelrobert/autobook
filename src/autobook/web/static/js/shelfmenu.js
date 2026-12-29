@@ -1,8 +1,9 @@
 // What can be done with a whole book on the shelf: another name, a copy, delete it, bring it back.
 
-import { G, api, bookApi, bookUrl, poll, shownName } from "./api.js";
+import { G, Stopped, api, bookApi, bookUrl, poll, shownName } from "./api.js";
 import { el, icon, popup, toast } from "./dom.js";
 import { date, num, t } from "./i18n.js";
+import { stopButton } from "./stop.js";
 
 const redraw = () => window.dispatchEvent(new HashChangeEvent("hashchange"));
 
@@ -21,8 +22,9 @@ export function shelfMenu(b) {
   return btn;
 }
 
-// A dialog with a main button. go() does the work and answers true when the dialog can close;
-// while it runs nothing can be pressed. Without go there is only "Close".
+// A dialog with a main button. go(say, stop) does the work and answers true when the dialog can close;
+// while it runs nothing can be pressed but "Cancel", if a job is given that button (stop). Without go there is
+// only "Close".
 function dialog({ title, body, button, danger = false, cls = "", go }) {
   document.querySelector(".modal-back")?.remove();
   let busy = false;
@@ -47,11 +49,15 @@ function dialog({ title, body, button, danger = false, cls = "", go }) {
       off(true);
       say("");
       let done = false;
+      const stop = stopButton();
+      cancel.replaceWith(stop);
       try {
-        done = await go(say);
+        done = await go(say, stop);
       } catch (err) {
-        say(why(err), true);
+        if (err instanceof Stopped) say(t("stop.done"));
+        else say(why(err), true);
       }
+      stop.replaceWith(cancel);
       busy = false;
       off(false);
       if (done) close();
@@ -96,10 +102,10 @@ function renameDialog(b) {
 function copyDialog(b) {
   const f = field(t("copy.label"), t("copy.name", { name: shownName(b) }));
   dialog({ title: t("copy.title"), button: t("copy.go"), body: [el("p", {}, t("copy.lead")), f.node],
-    go: async say => {
+    go: async (say, stop) => {
       say(t("copy.working"));
       const { job } = await api("POST", bookApi(b.name, "copy"), { name: f.input.value });
-      const r = await poll(job, j => { if (j.total) say(t("copy.progress", { p: num(100 * j.done / j.total) })); });
+      const r = await poll(job, j => { if (j.total) say(t("copy.progress", { p: num(100 * j.done / j.total) })); }, { stop });
       if (!r.book) {
         say(t("copy.space", { size: size(r.space) }), true);
         return false;

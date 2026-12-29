@@ -2,11 +2,12 @@
 // from for the book and every chapter (or for one chapter). Nothing changes until "Übernehmen"; that is
 // one normal plan change, so it can be undone.
 
-import { G, bookApi, runJob } from "./api.js";
+import { G, Stopped, bookApi, runJob } from "./api.js";
 import { keyDialog } from "./appinfo.js";
 import { el, icon } from "./dom.js";
 import { t } from "./i18n.js";
 import * as P from "./plan.js";
+import { stopButton } from "./stop.js";
 
 const TONES = ["plain", "warm", "playful", "poetic"];
 
@@ -47,13 +48,15 @@ export function titlesDialog(B, chapterId = null) {
     ask.disabled = again.disabled = true;
     msg.className = "key-msg";
     msg.textContent = "";
-    out.replaceChildren(el("div", { class: "loading" }, el("span", { class: "spinner" }), t("titles.working")));
+    const stop = stopButton("btn small ghost");
+    out.replaceChildren(el("div", { class: "loading" }, el("span", { class: "spinner" }), t("titles.working"), stop));
     try {
-      result = await runJob(bookApi(B.name, "titles"), { tone, subtitles: subs.checked, chapter: chapterId, fresh });
+      result = await runJob(bookApi(B.name, "titles"), { tone, subtitles: subs.checked, chapter: chapterId, fresh }, undefined, { stop });
     } catch (e) {
+      const stopped = e instanceof Stopped;
       out.replaceChildren();
-      msg.textContent = t("titles.failed", { msg: e.message });
-      msg.classList.add("error");
+      msg.textContent = stopped ? t("stop.done") : t("titles.failed", { msg: e.message });
+      msg.classList.toggle("error", !stopped);
       ask.disabled = again.disabled = false;
       return;
     }

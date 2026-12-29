@@ -13,7 +13,8 @@ autobook picks the photos, builds chapters and titles, and hands the layout to
    then *Run anyway*. This only happens at the first installation.
 3. autobook installs itself for your Windows user (no administrator needed) with an icon on the desktop
    and in the Start menu, opens in your browser and shows a small icon next to the clock: *Open
-   autobook*, *Check for updates*, *Quit*. Starting it again just opens the browser again.
+   autobook*, *Check for updates*, *Quit*. Starting it again just opens the browser again. *Quit* asks first
+   while autobook is still working on a book.
 4. For the AI (best photos, titles; a book usually costs a few cents): *⋯* → *OpenAI key*, paste your
    key from [platform.openai.com/api-keys](https://platform.openai.com/api-keys). It is kept in Windows'
    password store (Credential Manager). Without a key autobook chooses the photos without AI.
@@ -54,6 +55,8 @@ It speaks German and English (switch at the top right; a new language is one mor
 
 - **My books**: every book in your library (`~/autobook`, or `--library DIR` / `AUTOBOOK_LIBRARY`) as a cover,
   with its state in words ("Ready to print", "Step 3 of 5").
+- **Abbrechen**: every step that takes a while can be cancelled, and the book is then as it was before. You can
+  also just go to another page or close the window: autobook carries on, and the shelf shows what it is doing.
 1. **Photos**: pick the folder from tiles with preview photos, dates and a favourites marker; autobook looks
    at the photos (dates, places, sharpness, near-identical shots, your favourite marks). A folder that
    already has a book says so and opens that book; a second book from it is one click away. The start

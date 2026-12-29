@@ -14,7 +14,7 @@ import math
 import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from importlib import resources
 
@@ -193,6 +193,7 @@ class AIClient:
         self.calls: dict[str, int] = {}  # per task kind, for the error summary
         self.errors: list[dict] = []  # failed requests: {kind, id, error}
         self._keeping = threading.Lock()  # one answer is stored at a time
+        self.check: Callable[[], None] = lambda: None  # raises autobook.jobs.Stopped when someone stops the step
 
     def _model(self, req: AIRequest) -> str:
         return req.model or self.model
@@ -313,10 +314,14 @@ class AIClient:
             with ThreadPoolExecutor(self.concurrency) as ex:
                 try:
                     calls = [ex.submit(lambda r: self._keep(self._call_one(r), keep), r) for r in reqs]
-                    for i, call in enumerate(as_completed(calls), 1):
-                        res = call.result()
-                        out[res.custom_id] = res
-                        progress("ai", i, len(reqs))
+                    waiting = set(calls)
+                    while waiting:
+                        self.check()  # an answer can take a minute: do not wait for it to notice a stop
+                        ended, waiting = wait(waiting, timeout=0.3, return_when=FIRST_COMPLETED)
+                        for call in ended:
+                            res = call.result()
+                            out[res.custom_id] = res
+                            progress("ai", len(out), len(reqs))
                 except BaseException:  # stopped: the calls under way are kept, no new one is started (or paid)
                     ex.shutdown(wait=False, cancel_futures=True)
                     raise

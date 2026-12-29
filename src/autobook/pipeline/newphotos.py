@@ -28,6 +28,7 @@ from autobook.discover.walk import scan as walk
 from autobook.export.profile import load_profile
 from autobook.files import read_json
 from autobook.i18n import format_range
+from autobook.jobs import unstoppable
 from autobook.pipeline.relocate import follow_paths, there
 from autobook.pipeline.scan import analyse_photos, read_photos, saving, settle, summary_again
 from autobook.pipeline.select import (
@@ -119,18 +120,19 @@ def _look(cat: Catalog, work: Work, folders: list[Path], exclude: list[Path], pr
 
     others = [e for e in cat.kv_get("scan_errors", []) if not any(_inside(e[0], f) for f in folders)]
     errors = [e for e in errors if not e[1].startswith("duplicate of")]
-    if ids or moved:
-        roots = cat.kv_get("roots", [])
-        if ids:
-            roots += [str(f) for f in folders if not any(_inside(f, r) for r in roots)]
-        cat.set_active(ids, True)
-        photos = [p for p in cat.joined() if p.get("phash")]
-        _settle(cat, photos, set(ids), roots, [*others, *errors])
-        cat.kv_set(ARRIVED, {**cat.kv_get(ARRIVED, {}),
-                             **dict.fromkeys(ids, datetime.now().isoformat(timespec="seconds"))})
-    else:
-        cat.kv_set("scan_errors", [*others, *errors])
-    cat.commit()  # all of it at once
+    with unstoppable(progress):
+        if ids or moved:
+            roots = cat.kv_get("roots", [])
+            if ids:
+                roots += [str(f) for f in folders if not any(_inside(f, r) for r in roots)]
+            cat.set_active(ids, True)
+            photos = [p for p in cat.joined() if p.get("phash")]
+            _settle(cat, photos, set(ids), roots, [*others, *errors])
+            cat.kv_set(ARRIVED, {**cat.kv_get(ARRIVED, {}),
+                                 **dict.fromkeys(ids, datetime.now().isoformat(timespec="seconds"))})
+        else:
+            cat.kv_set("scan_errors", [*others, *errors])
+        cat.commit()  # all of it at once
     return ids, len(moved), errors
 
 

@@ -3,10 +3,11 @@
 // like epubli: the inner pages and the cover as files of their own, the cover at the size its
 // cover calculator gives (typed in here), and the steps of ordering there.
 
-import { G, api, bookApi, bookUrl, poll, profileOf, runJob } from "../api.js";
-import { el, icon, show } from "../dom.js";
+import { G, Left, Stopped, api, bookApi, bookUrl, poll, profileOf, runJob } from "../api.js";
+import { el, icon, show, toast } from "../dom.js";
 import { num, t } from "../i18n.js";
 import * as P from "../plan.js";
+import { stopButton } from "../stop.js";
 import { layout } from "./book.js";
 import { bookCover } from "./books.js";
 
@@ -34,16 +35,24 @@ function cover(B) {
 }
 
 async function makePrintFile(B) {
+  const stop = stopButton();
   show(el("div", { class: "page narrow center" }, cover(B),
     el("h1", {}, t("print.making")), el("p", { class: "lead" }, t("print.makingLead")),
-    el("div", { class: "loading" }, el("span", { class: "spinner" }), t("print.makingWait"))));
+    el("div", { class: "loading" }, el("span", { class: "spinner" }), t("print.makingWait")), stop));
   try {
-    const rep = B.job && B.job.kind === "release" ? await poll(B.job.id) : await runJob(bookApi(B.name, "release"));
+    const rep = B.job && B.job.kind === "release" ? await poll(B.job.id, undefined, { stop, page: true })
+      : await runJob(bookApi(B.name, "release"), undefined, undefined, { stop, page: true });
     B.job = null;
     B.release = rep;
     B.print_outdated = false;
     return rep;
   } catch (e) {
+    if (e instanceof Left) return null;
+    if (e instanceof Stopped) {
+      toast(t("stop.done"));
+      location.hash = bookUrl(B.name, "book");
+      return null;
+    }
     show(el("div", { class: "page narrow" }, el("h1", {}, t("print.failed")),
       el("details", { class: "card" }, el("summary", {}, t("print.details")), el("pre", {}, e.message)),
       el("a", { class: "btn", href: bookUrl(B.name, "book") }, t("book.title"))));

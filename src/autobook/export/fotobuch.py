@@ -23,13 +23,16 @@ import logging
 import math
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import threading
 import unicodedata
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import partial
 from importlib import resources
 from pathlib import Path
 
@@ -43,6 +46,7 @@ from autobook.export.signature import page_signatures
 from autobook.export.style import FRAME_MM, OPENER_PREFIX, paint, rgb
 from autobook.files import read_json, remove_tree, replace, write_json
 from autobook.i18n import format_range
+from autobook.jobs import check, unstoppable
 from autobook.plan.models import BookPlan, Chapter, PlanPhoto
 from autobook.render.pages import (
     COVER_SCRIM,
@@ -70,6 +74,9 @@ FOTOBUCH_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"}
 # an update that changes more photos than this re-lays the book out, if nobody edited it in Fotobuch
 BIG_CHANGE_MIN = 20
 BIG_CHANGE_SHARE = 0.15
+CHECK_S = 0.25  # how often a running Fotobuch looks whether it is to stop
+BEFORE = "layout.before"  # the old layout while a new one is made
+DROPPED = "layout.dropped-"  # and when that is complete
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 
@@ -96,12 +103,34 @@ class Fotobuch:
         if not self.bin:
             raise FotobuchError("fotobuch binary not found: install it from "
                                 "https://github.com/EddyXorb/fotobuch/releases or set FOTOBUCH_BIN")
+        self._check: Callable[[], None] | None = None
+
+    @contextmanager
+    def may_stop(self, progress) -> Iterator[None]:
+        """In this block Fotobuch is ended when someone stops the step. Only where the project it works on is
+        thrown away then, or is not changed by the command."""
+        self._check = partial(check, progress)
+        try:
+            yield
+        finally:
+            self._check = None
 
     def run(self, args: list[str], cwd: Path) -> str:
         env = {**os.environ, "NO_COLOR": "1", "RUST_LOG": os.environ.get("RUST_LOG", "info")}
-        p = subprocess.run([self.bin, *map(str, args)], cwd=str(cwd), capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", env=env, **no_window())
-        out = ANSI.sub("", (p.stdout or "") + (p.stderr or ""))
+        p = subprocess.Popen([self.bin, *map(str, args)], cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True, encoding="utf-8", errors="replace", env=env, **no_window())
+        try:
+            while True:
+                try:
+                    stdout, stderr = p.communicate(timeout=CHECK_S if self._check else None)
+                    break
+                except subprocess.TimeoutExpired:
+                    self._check()
+        except BaseException:
+            p.kill()
+            p.communicate()  # it has ended and holds no file any more
+            raise
+        out = ANSI.sub("", (stdout or "") + (stderr or ""))
         if p.returncode != 0:
             tail = "\n".join(out.strip().splitlines()[-25:])
             raise FotobuchError(f"fotobuch {' '.join(map(str, args))} failed (exit {p.returncode}):\n{tail}")
@@ -599,6 +628,7 @@ def export(plan: BookPlan, work: Work, profile: Profile | str | None = None, *, 
     fb = fb or Fotobuch()
     project_dir = work.project_parent / PROJECT
     note = None
+    undo_unfinished(work)
     if project_dir.exists() and not fresh:
         before = read_json(work.manifest, {}).get("profile")
         if not before or before == profile.name or _same_pages(before, profile):
@@ -608,7 +638,6 @@ def export(plan: BookPlan, work: Work, profile: Profile | str | None = None, *, 
     if project_dir.exists():
         if not (project_dir / f"{PROJECT}.yaml").exists():
             raise ExportConflict(f"{project_dir} exists but is not an autobook/Fotobuch project; not deleting it")
-        remove_tree(project_dir)
     r = _fresh(plan, work, profile, fb, project_dir, progress, bool(guides))
     if note:
         r.warnings.insert(0, note)
@@ -626,7 +655,7 @@ def _guide_settings(on: bool) -> dict[str, bool]:
     return {"preview.show_preview_watermark": on, "preview.show_borders": on}
 
 
-def _stage(plan: BookPlan, work: Work) -> tuple[dict, dict[str, str]]:
+def _stage(plan: BookPlan, work: Work, progress) -> tuple[dict, dict[str, str]]:
     """Stage chapter files. Returns (photos manifest, chapter id -> group)."""
     groups = {ch.id: chapter_group(i, ch) for i, ch in enumerate(plan.chapters, 1)}
     photos: dict[str, dict] = {}
@@ -639,6 +668,7 @@ def _stage(plan: BookPlan, work: Work) -> tuple[dict, dict[str, str]]:
         for p in ch.photos:
             if p.layout == "spread":  # drawn by autobook across two pages, not a Fotobuch photo
                 continue
+            check(progress)
             name = staged_name(p, used)
             link_or_copy(Path(p.path), work.staging / g / name)
             photos[p.id] = {"fid": f"{g}/{name}", "group": g, "file": name, "chapter": ch.id,
@@ -812,7 +842,6 @@ def _finish(plan, work, profile, fb, project_dir, data, gen, cat, made, warnings
     out = fb.run(["build"], project_dir)
     # "N photo(s) but M slot(s)" is Fotobuch's normal state between `place` and `build`
     warnings += [ln.strip() for ln in out.splitlines() if "WARN" in ln and "slot(s)" not in ln]
-    made.save()
     built = read_state(project_dir)
     by_group = {group: ch.id for ch, (group, _) in zip(plan.chapters, gen.dividers)}
     split: dict[str, list] = {ch.id: [] for ch in plan.chapters}
@@ -866,14 +895,84 @@ def _gen_group_sort_key(data) -> None:
 
 
 def _fresh(plan, work, profile, fb, project_dir, progress, guides: bool, laid_out: str = "ignore") -> ExportResult:
+    """Lay the whole book out. The layout there is steps aside meanwhile and comes back when this is stopped or
+    fails."""
+    try:
+        _step_aside(work)
+        with fb.may_stop(progress):
+            return _new_project(plan, work, profile, fb, project_dir, progress, guides, laid_out)
+    except BaseException:
+        try:
+            undo_unfinished(work)
+        except OSError:  # a file is open: the next layout begins with this
+            log.warning("cannot bring back the old layout of %s yet", work.root.name, exc_info=True)
+        raise
+
+
+def _layout_dirs(work: Work) -> dict[str, Path]:
+    return {"project": work.project_parent / PROJECT, "staging": work.staging}
+
+
+def _originals(work: Work) -> list[str]:
+    cat = Catalog(work.catalog)
+    try:
+        return [r["path"] for r in cat.photos(active_only=False)]
+    finally:
+        cat.close()
+
+
+def _step_aside(work: Work) -> None:
+    before = work.root / BEFORE
+    before.mkdir()
+    dirs = _layout_dirs(work)
+    write_json(before / "was.json", [name for name, d in dirs.items() if d.exists()])
+    if work.manifest.exists():
+        shutil.copy2(work.manifest, before / work.manifest.name)
+    for name, d in dirs.items():
+        if d.exists():
+            replace(d, before / name)
+
+
+def _let_go(work: Work) -> None:
+    """The new layout is complete: the old one goes."""
+    replace(work.root / BEFORE, work.root / f"{DROPPED}{secrets.token_hex(4)}")  # at once: it cannot come back now
+    for old in work.root.glob(f"{DROPPED}*"):
+        try:
+            remove_tree(old, _originals(work))
+        except OSError as e:  # a file of it is open: the next layout tries again
+            log.warning("cannot remove the old layout of %s yet: %s", work.root.name, e)
+
+
+def undo_unfinished(work: Work) -> None:
+    """Bring back the layout that stepped aside for one that was not finished (stopped, failed, or autobook was
+    closed). Can itself be interrupted and done again."""
+    before = work.root / BEFORE
+    if not before.exists():
+        return
+    was = read_json(before / "was.json")
+    if was is not None:  # else nothing had been moved yet
+        originals = _originals(work)
+        for name, d in _layout_dirs(work).items():
+            if (before / name).exists():
+                remove_tree(d, originals)
+                replace(before / name, d)
+            elif name not in was:  # the first layout: there was nothing
+                remove_tree(d, originals)
+        if (before / work.manifest.name).exists():
+            replace(before / work.manifest.name, work.manifest)
+        elif "project" not in was:
+            work.manifest.unlink(missing_ok=True)
+    remove_tree(before)
+
+
+def _new_project(plan, work, profile, fb, project_dir, progress, guides: bool, laid_out: str) -> ExportResult:
     work.project_parent.mkdir(parents=True, exist_ok=True)
     cat = Catalog(work.catalog)
     warnings: list[str] = []
     made = Made(work)
     try:
-        remove_tree(work.staging, (r["path"] for r in cat.photos(active_only=False)))
         progress("stage", 0, 1)
-        photos, groups = _stage(plan, work)
+        photos, groups = _stage(plan, work, progress)
         cover_cfg = cover_config(profile, plan)
         about = int(profile.print.get("page_count_min", 0) or 0)  # _finish makes it fit the real page count
         cover = stage_cover(plan, work, cat, cover_cfg, profile.dpi, about, made) if profile.cover_enabled else {}
@@ -920,7 +1019,10 @@ def _fresh(plan, work, profile, fb, project_dir, progress, guides: bool, laid_ou
         manifest = {"project_dir": str(project_dir), "profile": profile.name, "fotobuch": fb.version(),
                     "chapters": [{"id": ch.id, "group": groups[ch.id]} for ch in plan.chapters],
                     "photos": photos, "cover": cover, "project_sha": project_sha(project_dir), **done.manifest}
-        write_json(work.manifest, manifest, indent=2)
+        with unstoppable(progress):
+            write_json(work.manifest, manifest, indent=2)
+            _let_go(work)
+            made.save()  # not before: it says what is in this project, not in the old one
         return ExportResult(project_dir, done.pdf, done.pages, warnings, "fresh", done.blank)
     finally:
         cat.close()
@@ -949,7 +1051,6 @@ def _update(plan, work, profile, fb, project_dir, progress, guides: bool | None 
         if guides is None:
             guides = bool(read_state(project_dir)["config"].get("preview", {}).get("show_borders", False))
         _need_all(plan, work)
-        remove_tree(project_dir)
         r = _fresh(plan, work, profile, fb, project_dir, progress, guides, laid_out="exactly")
         what = "the chapters changed" if new_chapters else f"{changes} photos changed"
         r.warnings.insert(0, f"{what} and the layout had no manual edits: laid out from scratch")
@@ -1019,22 +1120,24 @@ def _update(plan, work, profile, fb, project_dir, progress, guides: bool | None 
             gone += e.ids
         if gone:  # nothing in the project has changed yet
             raise PhotosMissing(list(dict.fromkeys(gone)))
-        if added or renewed:
-            save_state(project_dir, data)
-            add_files(fb, project_dir, added, "--allow-duplicates")
-            add_files(fb, project_dir, renewed, "--update")
-            data = load_state(project_dir)
-        data = _add_generated(fb, project_dir, data, gen, work, made)
-        # chapters moved by hand: the groups follow the plan's order (the pages are laid out in it anyway)
-        apply_order_and_weights(data, _sort_keys(plan, groups), {v["fid"]: v["weight"] for v in photos.values()})
-        done = _finish(plan, work, profile, fb, project_dir, data, gen, cat, made, warnings, photos, seen=seen,
-                       fits=old.get("fits"), spaces=spaces)
-        old.update(done.manifest)
-        old["photos"] = photos
-        old["chapters"] = [{"id": ch.id, "group": groups[ch.id]} for ch in plan.chapters]
-        # edited in Fotobuch once: that stays known until a fresh layout, or a later update would throw it away
-        old["project_sha"] = project_sha(project_dir) if untouched else None
-        write_json(work.manifest, old, indent=2)
+        with unstoppable(progress):
+            if added or renewed:
+                save_state(project_dir, data)
+                add_files(fb, project_dir, added, "--allow-duplicates")
+                add_files(fb, project_dir, renewed, "--update")
+                data = load_state(project_dir)
+            data = _add_generated(fb, project_dir, data, gen, work, made)
+            # chapters moved by hand: the groups follow the plan's order (the pages are laid out in it anyway)
+            apply_order_and_weights(data, _sort_keys(plan, groups), {v["fid"]: v["weight"] for v in photos.values()})
+            done = _finish(plan, work, profile, fb, project_dir, data, gen, cat, made, warnings, photos, seen=seen,
+                           fits=old.get("fits"), spaces=spaces)
+            old.update(done.manifest)
+            old["photos"] = photos
+            old["chapters"] = [{"id": ch.id, "group": groups[ch.id]} for ch in plan.chapters]
+            # edited in Fotobuch once: that stays known until a fresh layout, or a later update would throw it away
+            old["project_sha"] = project_sha(project_dir) if untouched else None
+            made.save()
+            write_json(work.manifest, old, indent=2)
         warnings.insert(0, f"update: {len(added)} added, {len(removed)} removed")
         return ExportResult(project_dir, done.pdf, done.pages, warnings, "update", done.blank)
     finally:

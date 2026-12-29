@@ -6,7 +6,7 @@
 // The palette on the cover: the colour of back and spine, and the photo across the whole cover.
 // "Choose the cut" moves a trimmed photo inside its space, so you decide which part is cut away.
 
-import { G, api, bookApi, bookUrl, loadBook, poll, profileOf, runJob, thumbUrl } from "../api.js";
+import { G, Left, Stopped, api, bookApi, bookUrl, loadBook, poll, profileOf, runJob, thumbUrl } from "../api.js";
 import { countSlider } from "../count.js";
 import { findFolder } from "../folders.js";
 import { el, icon, progressBar, show, toast } from "../dom.js";
@@ -15,19 +15,21 @@ import { t } from "../i18n.js";
 import { onLeave } from "../main.js";
 import { sizeButtons } from "../photos.js";
 import * as P from "../plan.js";
+import { stopButton } from "../stop.js";
 import { swapDialog } from "./browser.js";
 
 // Lay the pages out (again) with a progress screen. Returns false when the user has to decide
-// something first (a conflict with changes made in the Fotobuch program) or it failed.
+// something first (a conflict with changes made in the Fotobuch program), it failed, was stopped or left.
 export async function layout(B, { fresh = false, quiet = null } = {}) {
   const bar = el("div", { class: "grow" }, progressBar(0.05));
   const note = el("p", { class: "muted" }, t("book.layingLead"));
+  const stop = stopButton();
   if (quiet) {
     quiet.replaceChildren(el("div", { class: "relayout" }, el("span", { class: "spinner" }), t("book.relaying")));
   } else {
     show(el("div", { class: "page narrow center" },
       el("div", { class: "book-anim" }, icon("book", 64, { color: "var(--accent)", width: 1.2 })),
-      el("h1", {}, t("book.laying")), note, el("div", { class: "bar-wrap" }, bar)));
+      el("h1", {}, t("book.laying")), note, el("div", { class: "bar-wrap" }, bar), stop));
   }
   const onProgress = j => {
     if (j.stage === "fotobuch" && j.total) bar.replaceChildren(progressBar(0.2 + 0.8 * j.done / j.total));
@@ -35,9 +37,16 @@ export async function layout(B, { fresh = false, quiet = null } = {}) {
   };
   let r;
   try {
-    r = B.job && B.job.kind === "export" ? await poll(B.job.id, onProgress)
-      : await runJob(bookApi(B.name, "export"), { fresh }, onProgress);
+    const options = quiet ? {} : { stop, page: true };
+    r = B.job && B.job.kind === "export" ? await poll(B.job.id, onProgress, options)
+      : await runJob(bookApi(B.name, "export"), { fresh }, onProgress, options);
   } catch (e) {
+    if (e instanceof Left) return false;
+    if (e instanceof Stopped) {
+      toast(t("stop.done"));
+      location.hash = bookUrl(B.name, "selection");
+      return false;
+    }
     show(el("div", { class: "page narrow" }, el("h1", {}, t("book.failed")),
       el("details", { class: "card" }, el("summary", {}, t("print.details")), el("pre", {}, e.message)),
       el("a", { class: "btn", href: bookUrl(B.name, "selection") }, t("book.backToSelection"))));

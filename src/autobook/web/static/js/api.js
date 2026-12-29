@@ -21,20 +21,44 @@ export async function api(method, path, body) {
   return data;
 }
 
+export class Stopped extends Error {}  // someone stopped the job, here or in another window
+export class Left extends Error {}  // the person went to another page; the job goes on
+const STOPPING = 3000;  // ms: after that nobody has to watch it end (the last answers of the AI are on their way)
+
 // Follow a background job; onProgress(job) gets {stage, done, total}. Resolves with its result.
-export async function poll(jobId, onProgress = () => {}) {
+// stop: a stopButton() for this job. page: only as long as this page is open; the next page is not shown before
+// this one is through, so a page that waits for a job has to end when it is left.
+export async function poll(jobId, onProgress = () => {}, { stop = null, page = false } = {}) {
+  const at = location.hash;
+  let stopping = 0;
   for (let wait = 200; ; wait = Math.min(1200, wait * 1.25)) {  // small changes are done in a few seconds
     const j = await api("GET", `/api/job/${jobId}`);
+    if (page && location.hash !== at) throw new Left();
     if (j.status === "done") return j.result;
     if (j.status === "error") throw new Error(j.error);
+    if (j.stopping) stopping = stopping || Date.now();
+    if (j.status === "stopped" || (stopping && Date.now() - stopping > STOPPING)) throw new Stopped();
+    stop?.follow(j);
     onProgress(j);
-    await new Promise(r => setTimeout(r, wait));
+    await pause(stopping ? 200 : wait, page);
   }
 }
 
-export async function runJob(path, body, onProgress) {
+function pause(ms, page) {
+  return new Promise(done => {
+    const end = () => {
+      clearTimeout(timer);
+      window.removeEventListener("hashchange", end);
+      done();
+    };
+    const timer = setTimeout(end, ms);
+    if (page) window.addEventListener("hashchange", end);
+  });
+}
+
+export async function runJob(path, body, onProgress, options) {
   const { job } = await api("POST", path, body);
-  return poll(job, onProgress);
+  return poll(job, onProgress, options);
 }
 
 export const bookApi = (name, path) => `/api/books/${enc(name)}/${path}`;

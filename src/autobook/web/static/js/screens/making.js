@@ -1,9 +1,10 @@
 // While autobook works: looking at the photos, choosing the best moments, writing the titles.
 // The job runs on the server, so this page can be closed and opened again.
 
-import { bookUrl, poll, thumbUrl } from "../api.js";
-import { el, icon, progressBar, show } from "../dom.js";
+import { Left, Stopped, bookUrl, poll, thumbUrl } from "../api.js";
+import { el, icon, progressBar, show, toast } from "../dom.js";
 import { num, t } from "../i18n.js";
+import { stopButton } from "../stop.js";
 
 const PHASES = { score: 0, rank: 1, titles: 2 };
 
@@ -20,11 +21,12 @@ export async function making(B) {
     ? [{ title: t("making.scan"), sub: "" }]
     : [{ title: t("making.look"), sub: "" }, { title: t("making.choose"), sub: "" }, { title: t("making.titles"), sub: "" }];
   const list = el("ol", { class: "phases" });
+  const stop = stopButton();
   const lead = el("p", { class: "lead" }, scan ? t("making.leadScan") : t("making.lead"));
   show(el("div", { class: "page narrow center" },
     tiles.length ? el("div", { class: "m-grid" }, tiles) : null,
-    el("h1", {}, scan ? t("making.titleScan") : t("making.title")), lead, list,
-    el("p", { class: "muted" }, t("making.leave"))));
+    el("h1", {}, scan ? t("making.titleScan") : t("making.title")), lead, list, stop,
+    el("p", { class: "muted" }, t("making.leave"), !scan && B.plan ? ` ${t("stop.keepsBook")}` : "")));
 
   let phase = 0;
   function draw(j) {
@@ -53,9 +55,16 @@ export async function making(B) {
   }
   draw(job);
   try {
-    await poll(job.id, draw);
-    if (location.hash.includes("/making")) location.hash = bookUrl(B.name, scan ? "wishes" : "selection");
+    await poll(job.id, draw, { stop, page: true });
+    location.hash = bookUrl(B.name, scan ? "wishes" : "selection");
   } catch (e) {
+    if (e instanceof Left) return;
+    if (e instanceof Stopped) {
+      toast(t(!scan && B.brief?.use_ai ? "stop.doneAi" : "stop.done"), { ms: 6000 });
+      location.hash = scan ? "#/" : bookUrl(B.name, "wishes");
+      return;
+    }
+    stop.remove();
     list.replaceChildren(el("li", { class: "phase error" }, icon("warn", 22), el("span", { class: "col" },
       el("span", { class: "ph-title" }, t("making.failed")),
       el("details", {}, el("summary", {}, t("print.details")), el("pre", {}, e.message)))));

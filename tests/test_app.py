@@ -159,11 +159,11 @@ def test_fotobuch_runs_without_a_console_window(tmp_path, monkeypatch):
 
     seen = {}
 
-    def fake_run(cmd, **kw):
+    def fake_popen(cmd, **kw):
         seen.update(kw)
-        return SimpleNamespace(returncode=0, stdout="fotobuch 0.3.0", stderr="")
+        return SimpleNamespace(returncode=0, communicate=lambda timeout=None: ("fotobuch 0.3.0", ""))
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
     monkeypatch.setattr(sys, "platform", "linux")
     Fotobuch(binary="fotobuch").run(["--version"], tmp_path)
     assert "creationflags" not in seen  # elsewhere nothing changes

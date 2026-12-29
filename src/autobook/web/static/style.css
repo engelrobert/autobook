@@ -618,6 +618,7 @@ button.lb-sib:hover { border-color: #fff; }
 .add-choice { flex-direction: row; align-items: flex-start; gap: 16px; color: var(--ink); }
 .add-choice .icon { flex-shrink: 0; color: var(--accent); }
 .add-choice .choice-sub { overflow-wrap: anywhere; }
+.page.center > .loading { padding: 12px 0; }  /* a line above the cancel button, not a page of its own */
 .add-progress { display: flex; flex-direction: column; gap: 12px; width: 100%; max-width: 640px; text-align: left; }
 .add-group { display: flex; flex-direction: column; gap: 16px; }
 .add-group > .row { align-items: flex-end; }

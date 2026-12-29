@@ -20,6 +20,7 @@ from autobook.discover.favourites import detect as detect_favourites
 from autobook.discover.metadata import PhotoMeta, content_id, read_metadata
 from autobook.discover.walk import scan as walk
 from autobook.files import write_json
+from autobook.jobs import unstoppable
 from autobook.select.scoring import local_scores
 from autobook.settings import Work
 from autobook.thumbs import make_thumbs
@@ -93,13 +94,13 @@ def _scan(cat: Catalog, roots: list[Path], work: Work, progress: Progress, worke
     errors += analyse_photos(cat, work, list(metas.values()), progress, workers)
 
     # 3. events, places, duplicates, local scores (always recomputed: cheap)
-    photos = [p for p in cat.joined() if p.get("phash")]
-    events = name_events(describe_events(split_events(photos)))
-    settle(cat, photos, events, [str(Path(r).resolve()) for r in roots], errors)
-    cat.commit()
-
-    summary = build_summary(cat, events, len(photos), errors)
-    write_json(work.summary, summary, indent=2)
+    with unstoppable(progress):
+        photos = [p for p in cat.joined() if p.get("phash")]
+        events = name_events(describe_events(split_events(photos)))
+        settle(cat, photos, events, [str(Path(r).resolve()) for r in roots], errors)
+        cat.commit()
+        summary = build_summary(cat, events, len(photos), errors)
+        write_json(work.summary, summary, indent=2)
     return summary
 
 

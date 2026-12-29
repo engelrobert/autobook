@@ -53,7 +53,8 @@ async function route() {
         el("a", { class: "btn", href: "#/" }, t("nav.books"))));
       return;
     }
-    const step = LEGACY[parts[2]] || parts[2] || defaultStep(B);
+    let step = LEGACY[parts[2]] || parts[2] || defaultStep(B);
+    if (B.job?.kind === "select" && STEP_OF[step] >= 2) step = "making";  // the selection there is gets replaced
     header(B, step);
     const screens = { wishes, making, selection, book: bookStep, print: printStep, add, gold };
     return (screens[step] || wishes)(B);

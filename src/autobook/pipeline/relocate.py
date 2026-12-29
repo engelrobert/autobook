@@ -17,6 +17,7 @@ from autobook.discover.metadata import content_id
 from autobook.discover.walk import long_path
 from autobook.discover.walk import scan as walk
 from autobook.files import write_text
+from autobook.jobs import unstoppable
 from autobook.plan import history
 from autobook.plan.models import BookPlan
 from autobook.settings import Work
@@ -54,16 +55,17 @@ def relocate(work: Work, folder: Path, progress: Callable[[str, int, int], None]
 
         old_roots = cat.kv_get("roots", [])
         roots = _new_roots(old_roots, folder, [(r["path"], found[r["id"]]) for r in gone if r["id"] in found])
-        for pid, path in found.items():
-            cat.move_photo(pid, str(path), os.stat(long_path(path)).st_mtime)
-        cat.kv_set("roots", roots)
-        cat.commit()
+        with unstoppable(progress):
+            for pid, path in found.items():
+                cat.move_photo(pid, str(path), os.stat(long_path(path)).st_mtime)
+            cat.kv_set("roots", roots)
+            cat.commit()
+            marker = work.root / MARKER
+            if marker.exists():
+                write_text(marker, roots[0])
+            follow_paths(work)
     finally:
         cat.close()
-    marker = work.root / MARKER
-    if marker.exists():
-        write_text(marker, roots[0])
-    follow_paths(work)
     log.info("%s: %d of %d photos found again in %s", work.root.name, len(found), len(gone), folder)
     return {"ok": True, "found": len(found), "gone": len(gone)}
 

@@ -21,6 +21,7 @@ from pathlib import Path
 
 from autobook.catalog import Catalog
 from autobook.files import read_json, remove_tree, replace, set_aside, warn_once, write_json
+from autobook.jobs import unstoppable
 from autobook.pipeline.relocate import MARKER
 from autobook.settings import Work
 
@@ -157,6 +158,9 @@ def copy_book(library: Path, work: Work, shown: str, progress: Callable[[str, in
     """The same book once more, under another name; returns its folder name. Pages, texts, Undo steps and the
     answers of the AI come along, so nothing has to be made (or paid for) again.
     naming: a lock held while the copy gets its folder name, so that no other book takes it."""
+    from autobook.export.fotobuch import undo_unfinished
+
+    undo_unfinished(work)
     cache = library / ".cache"
     for old in cache.glob(f"{COPYING}*") if cache.exists() else []:  # left when autobook was closed while copying
         if datetime.now().timestamp() - old.stat().st_mtime > 86400:
@@ -180,7 +184,7 @@ def copy_book(library: Path, work: Work, shown: str, progress: Callable[[str, in
                 shutil.copy2(work.root / f, tmp / f)
             else:
                 _link(work.root / f, tmp / f)
-        with naming or nullcontext():
+        with unstoppable(progress), naming or nullcontext():
             name = free_name(library, shown)
             repath(tmp, work.root, library.resolve() / name)
             if shown != shown_name(Work(tmp), name):
@@ -203,7 +207,7 @@ def _files_of(root: Path) -> list[Path]:
     out = []
     for d, dirs, files in os.walk(root):
         rel = Path(d).relative_to(root)
-        dirs[:] = [x for x in dirs if not (rel == Path() and x in NOT_COPIED)
+        dirs[:] = [x for x in dirs if not (rel == Path() and (x in NOT_COPIED or x.startswith("layout.dropped-")))
                    and not (x == "log" and rel.parts[:1] == ("fotobuch",))]
         out += [rel / f for f in files if not f.endswith(".tmp") and not f.startswith("catalog.sqlite-")
                 and not (rel == Path() and f in NOT_COPIED)]
