@@ -302,7 +302,7 @@ def _files(work: Work):
     """Everything that makes up the layout, by content."""
     dirs = [work.root / "fotobuch/book", work.staging, work.manifest]
     files = [f for d in dirs for f in ([d] if d.is_file() else d.rglob("*")) if f.is_file()]
-    return {str(f.relative_to(work.root)): f.read_bytes() for f in files if "log" not in f.parts and ".git" not in f.parts}
+    return {f.relative_to(work.root).as_posix(): f.read_bytes() for f in files if "log" not in f.parts and ".git" not in f.parts}
 
 
 @requires_fotobuch
