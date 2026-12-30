@@ -259,6 +259,14 @@ The browser app bundles the fonts Newsreader and Inter (SIL Open Font License, t
 `src/autobook/web/static/fonts/`). The app is vanilla JavaScript modules without a build step
 (`src/autobook/web/static/js/`, one module per step under `screens/`).
 
+### Newer packages and known security holes
+
+Dependabot (`.github/dependabot.yml`) opens pull requests for newer packages once a month, tested on Linux
+and Windows like every change. The `audit` workflow looks up all locked packages in the
+[OSV](https://osv.dev) database of known security holes, on every change and weekly; run it yourself with
+`uv audit`. A new Fotobuch version is a change by hand: `FOTOBUCH_VERSION` in both workflows, the default in
+`get_fotobuch.ps1`, and the page template (`tools/make_template.py` with Fotobuch's new `fotobuch.typ`).
+
 ### Releasing a new version (Windows app and updates)
 
 1. Raise `version` in `pyproject.toml` (e.g. `0.2.0` → `0.2.1`) and run `uv lock`.

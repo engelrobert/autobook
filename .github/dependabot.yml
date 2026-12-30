@@ -1,0 +1,26 @@
+# Dependabot opens pull requests for newer versions; CI tests them on Linux and Windows, and nothing
+# reaches main or the app until one is merged. Not covered: Fotobuch (FOTOBUCH_VERSION in the workflows).
+version: 2
+updates:
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7  # a broken or hijacked release is usually noticed and withdrawn within days
+    versioning-strategy: increase  # pyproject.toml too: "uv tool install ." does not read uv.lock
+    allow:
+      - dependency-type: all  # also what our packages bring along: the Windows app ships it
+    groups:
+      python:  # one pull request for all small updates; each major version gets its own
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]

@@ -1,0 +1,28 @@
+name: audit
+
+# Looks up every locked package (uv.lock: what the Windows app ships, plus the test tools) in the OSV
+# database of known security holes. Weekly as well, because holes become known without a change here.
+# A hole that does not concern autobook goes into [tool.uv.audit] in pyproject.toml, with the reason.
+on:
+  push:
+    branches-ignore: ["dependabot/**"]  # tested as pull requests
+  pull_request:
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  packages:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.13.1"  # "uv audit" is a preview: a later uv may change it
+
+      - name: Known security holes
+        run: uv audit --locked --preview-features audit-command

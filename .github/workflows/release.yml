@@ -19,7 +19,6 @@ jobs:
     env:
       PYTHONUTF8: "1"
       FOTOBUCH_VERSION: v0.3.0
-      VPK_VERSION: 1.2.161  # the same version as the velopack Python package in uv.lock
     steps:
       - uses: actions/checkout@v4
 
@@ -33,6 +32,10 @@ jobs:
             throw "tag ${{ github.ref_name }} does not match the version in pyproject.toml ($ver)"
           }
           "VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          # the tool that makes the installer has to match the velopack package inside the app
+          $vpk = [regex]::Match((Get-Content uv.lock -Raw), 'name = "velopack"\r?\nversion = "([^"]+)"').Groups[1].Value
+          if (-not $vpk) { throw "no velopack version in uv.lock" }
+          "VPK_VERSION=$vpk" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Fotobuch
         shell: pwsh

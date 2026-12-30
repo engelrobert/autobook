@@ -2,6 +2,7 @@ name: ci
 
 on:
   push:
+    branches-ignore: ["dependabot/**"]  # tested as pull requests
   pull_request:
 
 jobs:
@@ -37,7 +38,7 @@ jobs:
           "FOTOBUCH_BIN=$env:USERPROFILE\fotobuch\fotobuch.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Tests
-        run: uv run --python 3.12 pytest -q
+        run: uv run --python 3.12 --locked pytest -q
 
       - name: CLI smoke test
         run: |
