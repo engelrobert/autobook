@@ -38,6 +38,22 @@ dev = [
     "httpx>=0.27",
     "pytest>=8.3",
 ]
+build = [
+    "pyinstaller>=6.22.3; sys_platform == 'win32'",  # the Windows app (release.yml)
+]
+
+[tool.uv]
+# what builds autobook and reverse-geocoder at install time; uv.lock does not fix these otherwise
+build-constraint-dependencies = [
+    "editables==0.6",
+    "hatchling==1.33.0",
+    "packaging==26.4",
+    "pathspec==1.1.1",
+    "pluggy==1.7.0",
+    "setuptools==84.2.1",
+    "tomlkit==0.15.3",
+    "trove-classifiers==2026.9.21.13",
+]
 
 [tool.uv.audit]
 # known security holes that do not concern autobook; the audit reports them again once a fix is out

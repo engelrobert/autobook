@@ -5,6 +5,9 @@ on:
     branches-ignore: ["dependabot/**"]  # tested as pull requests
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     strategy:
@@ -13,20 +16,26 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     env:
-      FOTOBUCH_VERSION: v0.3.0
       PYTHONUTF8: "1"
+      UV_PYTHON_PREFERENCE: only-managed  # the Python of .python-version, not the one of the runner
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.14.0"
 
       - name: Install fotobuch (Linux)
         if: runner.os == 'Linux'
         run: |
-          curl -sSLO https://github.com/EddyXorb/fotobuch/releases/download/$FOTOBUCH_VERSION/fotobuch-linux-x86_64.tar.gz
-          curl -sSLO https://github.com/EddyXorb/fotobuch/releases/download/$FOTOBUCH_VERSION/fotobuch-linux-x86_64.tar.gz.sha256
-          sha256sum -c fotobuch-linux-x86_64.tar.gz.sha256
-          mkdir -p "$HOME/fotobuch" && tar xzf fotobuch-linux-x86_64.tar.gz -C "$HOME/fotobuch"
+          file=fotobuch-linux-x86_64.tar.gz
+          version=$(jq -er .version packaging/fotobuch.json)
+          want=$(jq -er --arg f $file '.sha256[$f]' packaging/fotobuch.json)
+          curl -sSfLO "https://github.com/EddyXorb/fotobuch/releases/download/$version/$file"
+          echo "$want  $file" | sha256sum -c
+          mkdir -p "$HOME/fotobuch" && tar xzf $file -C "$HOME/fotobuch"
           echo "FOTOBUCH_BIN=$HOME/fotobuch/fotobuch" >> "$GITHUB_ENV"
           sudo apt-get install -y poppler-utils
 
@@ -34,15 +43,15 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          ./packaging/windows/get_fotobuch.ps1 -Dest "$env:USERPROFILE\fotobuch" -Version $env:FOTOBUCH_VERSION
+          ./packaging/windows/get_fotobuch.ps1 -Dest "$env:USERPROFILE\fotobuch"
           "FOTOBUCH_BIN=$env:USERPROFILE\fotobuch\fotobuch.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Tests
-        run: uv run --python 3.12 --locked pytest -q
+        run: uv run --locked pytest -q
 
       - name: CLI smoke test
         run: |
-          uv run autobook doctor
-          uv run autobook demo-photos demo --scale 0.4 --long-edge 1200
-          uv run autobook all demo --work book --offline
-          uv run autobook release --work book
+          uv run --locked autobook doctor
+          uv run --locked autobook demo-photos demo --scale 0.4 --long-edge 1200
+          uv run --locked autobook all demo --work book --offline
+          uv run --locked autobook release --work book

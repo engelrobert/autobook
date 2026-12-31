@@ -1,5 +1,5 @@
 # PyInstaller: the Windows app as a folder (Velopack packs and updates folders, not single files).
-#   uv run --with pyinstaller pyinstaller --noconfirm packaging/windows/autobook.spec
+#   uv run --group build pyinstaller --noconfirm packaging/windows/autobook.spec
 # Two programs share the folder: autobook.exe (no console; started by the installer's shortcuts)
 # and autobook-cli.exe (the command line). Fotobuch is copied in afterwards (get_fotobuch.ps1).
 from pathlib import Path

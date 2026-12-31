@@ -1,19 +1,19 @@
-# Fetch the Fotobuch release autobook is tested with, check its checksum and put fotobuch.exe
-# with its license notes into $Dest (the app looks for <app folder>\fotobuch\fotobuch.exe).
+# Fetch the Fotobuch release autobook is tested with (version and checksum in packaging\fotobuch.json) and put
+# fotobuch.exe with its license notes into $Dest (the app looks for <app folder>\fotobuch\fotobuch.exe).
 # Fotobuch is free software under the GNU AGPL v3: shipping it means shipping where its source is.
 param(
-    [string]$Dest = "dist\autobook\fotobuch",
-    [string]$Version = "v0.3.0"
+    [string]$Dest = "dist\autobook\fotobuch"
 )
 $ErrorActionPreference = "Stop"
+$pin = Get-Content (Join-Path $PSScriptRoot "..\fotobuch.json") -Raw | ConvertFrom-Json
+$Version = $pin.version
+$want = $pin.sha256."fotobuch-windows-x86_64.zip"
+if (-not $Version -or -not $want) { throw "version or checksum missing in packaging\fotobuch.json" }
 $base = "https://github.com/EddyXorb/fotobuch/releases/download/$Version"
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) "fotobuch-$Version"
 New-Item -ItemType Directory -Force $tmp | Out-Null
 $zip = Join-Path $tmp "fotobuch.zip"
-$sum = Join-Path $tmp "fotobuch.zip.sha256"
 Invoke-WebRequest "$base/fotobuch-windows-x86_64.zip" -OutFile $zip
-Invoke-WebRequest "$base/fotobuch-windows-x86_64.zip.sha256" -OutFile $sum
-$want = (Get-Content $sum -Raw).Trim().Split(" ")[0].ToLower()
 $got = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
 if ($want -ne $got) { throw "fotobuch checksum mismatch: $got, expected $want" }
 Expand-Archive $zip -DestinationPath (Join-Path $tmp "x") -Force

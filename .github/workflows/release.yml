@@ -4,10 +4,16 @@ name: release
 # draft GitHub release: Setup.exe for new installs, plus the Velopack update files the installed apps
 # fetch. Nothing reaches anyone until "Publish release" is pressed on GitHub.
 # "Run workflow" (Actions tab, any branch) makes the same build and tests without a release; its
-# Setup.exe is attached to the run as a download.
+# Setup.exe is attached to the run as a download. Pull requests that change what goes into the app or how it
+# is built (Dependabot's among them) get such a test build as well.
+#
+# Everything the build downloads is fixed: actions by commit, uv by version and checksum, Python in
+# .python-version, packages and PyInstaller in uv.lock, Fotobuch in packaging/fotobuch.json.
 on:
   push:
     tags: ["v*"]
+  pull_request:
+    paths: [".github/workflows/release.yml", ".python-version", "packaging/**", "pyproject.toml", "uv.lock"]
   workflow_dispatch:
 
 permissions:
@@ -15,21 +21,27 @@ permissions:
 
 jobs:
   windows:
-    runs-on: windows-latest
+    runs-on: windows-2025
     env:
       PYTHONUTF8: "1"
-      FOTOBUCH_VERSION: v0.3.0
+      UV_PYTHON_PREFERENCE: only-managed  # the app ships this Python: the one of .python-version, not the runner's
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.14.0"
+          checksum: 4599e5fcab7f4eb1c1524c2ead0a95f825971b5d32015cdc22477193b4b7e27f  # uv-x86_64-pc-windows-msvc.zip
+          enable-cache: false  # nothing an earlier run left behind goes into the app
 
       - name: Version
         shell: pwsh
         run: |
           $ver = (Select-String -Path pyproject.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
-          if ("${{ github.ref_type }}" -eq "tag" -and "${{ github.ref_name }}".TrimStart("v") -ne $ver) {
-            throw "tag ${{ github.ref_name }} does not match the version in pyproject.toml ($ver)"
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME.TrimStart("v") -ne $ver) {
+            throw "tag $env:GITHUB_REF_NAME does not match the version in pyproject.toml ($ver)"
           }
           "VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           # the tool that makes the installer has to match the velopack package inside the app
@@ -40,11 +52,12 @@ jobs:
       - name: Fotobuch
         shell: pwsh
         run: |
-          ./packaging/windows/get_fotobuch.ps1 -Dest "$env:RUNNER_TEMP\fotobuch" -Version $env:FOTOBUCH_VERSION
+          ./packaging/windows/get_fotobuch.ps1 -Dest "$env:RUNNER_TEMP\fotobuch"
           "FOTOBUCH_BIN=$env:RUNNER_TEMP\fotobuch\fotobuch.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Tests
-        run: uv run --python 3.12 --frozen pytest -q
+        if: github.event_name != 'pull_request'  # ci.yml runs them there
+        run: uv run --locked pytest -q
 
       - name: Build the app (PyInstaller)
         shell: pwsh
@@ -53,8 +66,8 @@ jobs:
           # where the installed app looks for updates
           Set-Content -Encoding utf8 src/autobook/_build.py `
             "UPDATE_FEED = `"https://github.com/${{ github.repository }}/releases/latest/download/`""
-          uv run --python 3.12 --frozen python packaging/windows/make_icon.py
-          uv run --python 3.12 --frozen --with pyinstaller pyinstaller --noconfirm --distpath dist --workpath build packaging/windows/autobook.spec
+          uv run --locked --no-default-groups --group build python packaging/windows/make_icon.py
+          uv run --locked --no-default-groups --group build pyinstaller --noconfirm --distpath dist --workpath build packaging/windows/autobook.spec
           Copy-Item -Recurse "$env:RUNNER_TEMP\fotobuch" dist/autobook/fotobuch
           Copy-Item LICENSE, NOTICE dist/autobook/
 
@@ -107,10 +120,6 @@ jobs:
             if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
           }
 
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: "8.0.x"
-
       - name: Installer and update files (Velopack)
         shell: pwsh
         env:
@@ -120,7 +129,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           # the latest published release, so the installed apps get a small delta update (release builds only:
           # a test build may carry a version that is released already, and vpk refuses to pack that again)
-          if ("${{ github.ref_type }}" -eq "tag") {
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
             # (gh without a tag means the latest published one. "vpk download" also takes drafts, and a delta
             # from a version nobody has makes every installed app download the full package)
             gh release download --repo "${{ github.repository }}" --pattern "*-full.nupkg" --dir releases
@@ -160,12 +169,12 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           vpk upload github --repoUrl "https://github.com/${{ github.repository }}" --token $env:GH_TOKEN `
-            --outputDir releases --releaseName "autobook $env:VERSION" --tag "${{ github.ref_name }}" --merge
+            --outputDir releases --releaseName "autobook $env:VERSION" --tag $env:GITHUB_REF_NAME --merge
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
       - name: Installer of a test build
         if: github.ref_type != 'tag'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: autobook-${{ env.VERSION }}-test-setup
           path: releases/*Setup.exe

@@ -1,5 +1,5 @@
 # Dependabot opens pull requests for newer versions; CI tests them on Linux and Windows, and nothing
-# reaches main or the app until one is merged. Not covered: Fotobuch (FOTOBUCH_VERSION in the workflows).
+# reaches main or the app until one is merged. Not covered: see README, Development.
 version: 2
 updates:
   - package-ecosystem: uv

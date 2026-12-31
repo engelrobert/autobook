@@ -261,11 +261,19 @@ The browser app bundles the fonts Newsreader and Inter (SIL Open Font License, t
 
 ### Newer packages and known security holes
 
-Dependabot (`.github/dependabot.yml`) opens pull requests for newer packages once a month, tested on Linux
-and Windows like every change. The `audit` workflow looks up all locked packages in the
+Everything that goes into the app or builds it has a fixed version. Dependabot (`.github/dependabot.yml`)
+opens pull requests for newer packages, PyInstaller and GitHub Actions once a month; they are tested on Linux
+and Windows and get a test build of the Windows app. The `audit` workflow looks up all locked packages in the
 [OSV](https://osv.dev) database of known security holes, on every change and weekly; run it yourself with
-`uv audit`. A new Fotobuch version is a change by hand: `FOTOBUCH_VERSION` in both workflows, the default in
-`get_fotobuch.ps1`, and the page template (`tools/make_template.py` with Fotobuch's new `fotobuch.typ`).
+`uv audit`.
+
+By hand, about twice a year or when a security hole is reported:
+
+- Python, which the Windows app ships: `.python-version`
+- uv: `version` in the three workflows, and its `checksum` in `release.yml`
+- what builds the packages: `build-constraint-dependencies` in `pyproject.toml`, then `uv lock`
+- Fotobuch: version and checksums in `packaging/fotobuch.json`, and the page template
+  (`tools/make_template.py` with Fotobuch's new `fotobuch.typ`)
 
 ### Releasing a new version (Windows app and updates)
 
